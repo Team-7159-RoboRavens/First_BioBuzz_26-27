@@ -14,12 +14,20 @@ public class ShotCalculator {
     // ---------------- Tuning: RPM ----------------
     // Tested shots: distance ("dist" in teleop telemetry, inches) and the RPM that scored. Keep sorted by distance.
     // RPM is a straight line between the two nearest points, past the ends it follows the end slope
-    public static double[] RPM_TABLE_DISTANCE = {32.7, 34.9, 46.2};
+    // Distances are 0.38 in more than measured: the CAD shooter and Limelight offsets put the shooter that much further
+    // from the HIVE for the same Limelight view
+    public static double[] RPM_TABLE_DISTANCE = {33.08, 35.28, 46.58};
     public static double[] RPM_TABLE_RPM = {189, 191, 195};
     // Added to every shot. Raise if every shot lands short, lower if every shot goes long
     public static double RPM_OFFSET = 0;
     public static double MIN_RPM = 120;
     public static double MAX_RPM = 320;
+
+    // ---------------- Clearance model ----------------
+    // True = ShotClearanceModel picks the RPM and heading that keep the ball farthest from the opening's edges
+    // (ball flight and opening shape, see that class). The table and plain aim are its starting guess, and are used
+    // as they are if it finds no shot that goes in. False = the table and plain aim only
+    public static boolean USE_CLEARANCE_MODEL = true;
 
     // ---------------- Tuning: aim point ----------------
     // Where the opening is. Our HIVE is this far from the center line along x (blue +x, red -x), inches
@@ -33,8 +41,9 @@ public class ShotCalculator {
     // Largest aim shift from the opening, inches
     public static double MAX_OPENING_SHIFT = 3;
     // Turns every shot this many degrees counterclockwise, for a shooter that pulls to one side
-    // 5.71 deg = 5 in left at 50 in (atan(5 / 50)), shots were landing right
-    public static double AIM_TRIM_DEG = 5.71;
+    // 5.71 deg was tuned with the old shooter / Limelight offsets, which put the shooter 1.15 in right of where it is
+    // (as the Limelight sees it), that aimed another 1.4 deg left at 45 in. 7.1 keeps the same teleop aim
+    public static double AIM_TRIM_DEG = 7.1;
 
     // ---------------- Tuning: shooting while moving ----------------
     // Seconds from deciding to shoot until the ball leaves. The robot's position and speed are predicted this far ahead
@@ -50,10 +59,10 @@ public class ShotCalculator {
 
     // ---------------- Robot geometry ----------------
     // Shooter position from the robot center, measured in the direction the shooter points: forward and to the
-    // left, inches. The shooter faces the robot's back, so this is 8.32 in toward the back and 3.01 in to the robot's
-    // left (looking from the intake end). Measure it to where the ball leaves
-    public static double SHOOTER_FORWARD = 8.32;
-    public static double SHOOTER_LEFT = -3.01;
+    // left, inches. The shooter faces the robot's back, so this is 5.79 in toward the back and 3.67 in to the robot's
+    // left (looking from the intake end). Ball center where it leaves the hood, from the robot CAD (2026-11-28)
+    public static double SHOOTER_FORWARD = 5.79;
+    public static double SHOOTER_LEFT = -3.67;
     // Pedro heading = shooter heading + this, the shooter points out the back of the robot
     public static double PEDRO_HEADING_OFFSET = Math.PI;
 
@@ -72,6 +81,10 @@ public class ShotCalculator {
         public double flightTime;
         // How fast the aim heading changes as the robot moves, rad/s counterclockwise, for the turn feedforward
         public double headingRate;
+        // Clearance model's smallest gap from the ball to the opening's edge, inches, NaN when it isn't used
+        public double clearance = Double.NaN;
+        // True when the clearance model set the RPM and heading
+        public boolean fromModel;
     }
 
     /**
@@ -151,6 +164,20 @@ public class ShotCalculator {
         shot.headingRate = (centerDy * moveVx - centerDx * moveVy) / (centerDistance * centerDistance);
 
         double rpm = tableRPM(distance) + RPM_OFFSET;
+        if (USE_CLEARANCE_MODEL) {
+            // Shooter position once the robot has turned to the plain aim
+            double aimCos = Math.cos(aimShooterHeading), aimSin = Math.sin(aimShooterHeading);
+            double modelX = releaseX + SHOOTER_FORWARD * aimCos - SHOOTER_LEFT * aimSin;
+            double modelY = releaseY + SHOOTER_FORWARD * aimSin + SHOOTER_LEFT * aimCos;
+            ShotClearanceModel.Result model = ShotClearanceModel.solve(modelX, modelY, releaseVx, releaseVy,
+                    rpm - RPM_OFFSET, aimShooterHeading, red);
+            shot.clearance = model.clearance;
+            if (model.valid) {
+                shot.fromModel = true;
+                rpm = model.rpm + RPM_OFFSET;
+                shot.heading = model.yaw + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
+            }
+        }
         shot.rpm = Math.max(MIN_RPM, Math.min(MAX_RPM, rpm));
         shot.distance = distance;
         shot.flightTime = flightTime;

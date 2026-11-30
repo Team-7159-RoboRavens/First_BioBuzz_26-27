@@ -13,15 +13,28 @@ import com.pedropathing.math.Pose;
 public final class KalmanPositionFilter {
     private static final double MILLIMETERS_PER_INCH = 25.4;
 
-    // Limelight measurement noise (1 sigma of about 2 inches and 3 degrees)
-    private static final double LIMELIGHT_POSITION_VARIANCE = 2.0 * 2.0;
-    private static final double LIMELIGHT_HEADING_VARIANCE = Math.toRadians(3.0) * Math.toRadians(3.0);
+    // ---------------- Tuning ----------------
+    // Limelight noise (1 sigma) for a multi tag solve at LIMELIGHT_REFERENCE_DISTANCE inches from the tags, sitting still.
+    // The Limelight pose moves a few inches while still, so this is set wider than its usual 2 in
+    public static double LIMELIGHT_POSITION_SIGMA = 3.0;
+    public static double LIMELIGHT_HEADING_SIGMA_DEG = 4.0;
+    public static double LIMELIGHT_REFERENCE_DISTANCE = 48;
+    // Noise grows with distance to the tags, between these multiples of the reference
+    public static double LIMELIGHT_MIN_DISTANCE_SCALE = 0.7;
+    public static double LIMELIGHT_MAX_DISTANCE_SCALE = 3.0;
+    // A pose from one tag (no multi tag fit) is this many times noisier
+    public static double LIMELIGHT_SINGLE_TAG_SCALE = 1.5;
+    // Seconds of image timing error (latency guess, exposure blur). Adds speed * this to the position sigma and
+    // turn rate * this to the heading sigma, so frames taken while moving or turning count for less
+    public static double LIMELIGHT_TIMING_SIGMA = 0.02;
 
-    // Odometry drift: variance added per inch driven / radian turned, plus a small amount per second for wheel slip
-    private static final double ODOMETRY_POSITION_VARIANCE_PER_INCH = 0.02;
-    private static final double ODOMETRY_HEADING_VARIANCE_PER_RADIAN = 0.0001;
-    private static final double ODOMETRY_POSITION_VARIANCE_PER_SECOND = 0.01;
-    private static final double ODOMETRY_HEADING_VARIANCE_PER_SECOND = 0.000001;
+    // Odometry drift: variance added per inch driven / radian turned, plus a small amount per second for wheel slip.
+    // A 94 in drive drifted under 0.1 in, 0.0005 is about 0.2 in per 100 in to leave room for slips and bumps
+    public static double ODOMETRY_POSITION_VARIANCE_PER_INCH = 0.0005;
+    public static double ODOMETRY_HEADING_VARIANCE_PER_RADIAN = 0.00002;
+    public static double ODOMETRY_POSITION_VARIANCE_PER_SECOND = 0.002;
+    public static double ODOMETRY_HEADING_VARIANCE_PER_SECOND = 0.000001;
+    // ----------------------------------------
 
     // Uncertainty of a starting pose passed to the constructor (1 inch and 2 degrees)
     private static final double START_POSITION_VARIANCE = 1.0;
@@ -35,8 +48,6 @@ public final class KalmanPositionFilter {
     private static final double HISTORY_SECONDS = 1.0;
     // Starting size of the history ring buffer (a power of two), it doubles if a second of loops doesn't fit
     private static final int HISTORY_CAPACITY = 256;
-    private static final double[] MEASUREMENT_VARIANCE = {
-            LIMELIGHT_POSITION_VARIANCE, LIMELIGHT_POSITION_VARIANCE, LIMELIGHT_HEADING_VARIANCE};
 
     private double x;
     private double y;
@@ -51,6 +62,13 @@ public final class KalmanPositionFilter {
     private double previousPinpointHeading;
     private double elapsedSeconds;
     private int rejectedPosesInARow;
+    // Sum of how far the rejected poses in a row were from the estimate, a reset moves by their average
+    private double rejectedSumX, rejectedSumY, rejectedSumCos, rejectedSumSin;
+    // What the last update did with its Limelight pose, for logging
+    public static final int LIMELIGHT_NONE = 0, LIMELIGHT_USED = 1, LIMELIGHT_REJECTED = 2, LIMELIGHT_RESET = 3;
+    private int lastLimelightResult = LIMELIGHT_NONE;
+    // Noise of the Limelight pose being used, {x, y, heading} variances
+    private final double[] measurementVariance = {9, 9, 0.005};
 
     // Past estimates as a ring buffer, the oldest is at historyStart
     private double[] historyTime = new double[HISTORY_CAPACITY];
@@ -134,6 +152,23 @@ public final class KalmanPositionFilter {
             Pose limelightPedroPose,
             double limelightLatencySeconds,
             double deltaTimeSeconds) {
+        return update(pinpointXMillimeters, pinpointYMillimeters, pinpointHeadingRadians, limelightPedroPose,
+                limelightLatencySeconds, limelightPositionVariance(LIMELIGHT_REFERENCE_DISTANCE, false, 0),
+                limelightHeadingVariance(LIMELIGHT_REFERENCE_DISTANCE, false, 0), deltaTimeSeconds);
+    }
+
+    /**
+     * Same as above, with the Limelight pose's noise from limelightPositionVariance() and limelightHeadingVariance()
+     */
+    public FieldPosition update(
+            double pinpointXMillimeters,
+            double pinpointYMillimeters,
+            double pinpointHeadingRadians,
+            Pose limelightPedroPose,
+            double limelightLatencySeconds,
+            double limelightPositionVariance,
+            double limelightHeadingVariance,
+            double deltaTimeSeconds) {
         if (!isFinite(pinpointXMillimeters)
                 || !isFinite(pinpointYMillimeters)
                 || !isFinite(pinpointHeadingRadians)
@@ -143,9 +178,13 @@ public final class KalmanPositionFilter {
         }
 
         elapsedSeconds += deltaTimeSeconds;
+        lastLimelightResult = LIMELIGHT_NONE;
         predict(pinpointXMillimeters, pinpointYMillimeters, pinpointHeadingRadians, deltaTimeSeconds);
         if (isUsablePose(limelightPedroPose)) {
             double latency = isFinite(limelightLatencySeconds) ? Math.max(0.0, limelightLatencySeconds) : 0.0;
+            measurementVariance[0] = limelightPositionVariance;
+            measurementVariance[1] = limelightPositionVariance;
+            measurementVariance[2] = limelightHeadingVariance;
             correct(limelightPedroPose, latency);
         }
         recordHistory();
@@ -163,9 +202,73 @@ public final class KalmanPositionFilter {
     // Moves the estimate by this much and trusts the result like a fresh Limelight pose, for a manual relocalize
     public void shiftEstimate(double deltaX, double deltaY, double deltaHeading) {
         applyCorrection(x, y, deltaX, deltaY, normalizeRadians(deltaHeading));
-        setCovariance(LIMELIGHT_POSITION_VARIANCE, LIMELIGHT_HEADING_VARIANCE);
+        setCovariance(limelightPositionVariance(LIMELIGHT_REFERENCE_DISTANCE, false, 0),
+                limelightHeadingVariance(LIMELIGHT_REFERENCE_DISTANCE, false, 0));
         hasFieldPose = true;
+        clearRejected();
+    }
+
+    /**
+     * Position variance (square inches) of one Limelight pose
+     *
+     * @param tagDistanceInches average distance from the camera to the tags it used
+     * @param singleTag true if the pose came from one tag instead of a multi tag fit
+     * @param speedInchesPerSecond robot speed when the image was taken
+     */
+    public static double limelightPositionVariance(double tagDistanceInches, boolean singleTag, double speedInchesPerSecond) {
+        double sigma = LIMELIGHT_POSITION_SIGMA * distanceScale(tagDistanceInches) * (singleTag ? LIMELIGHT_SINGLE_TAG_SCALE : 1);
+        double motion = speedInchesPerSecond * LIMELIGHT_TIMING_SIGMA;
+        return sigma * sigma + motion * motion;
+    }
+
+    /**
+     * Heading variance (square radians) of one Limelight pose, like limelightPositionVariance() but with the turn rate
+     */
+    public static double limelightHeadingVariance(double tagDistanceInches, boolean singleTag, double turnRateRadiansPerSecond) {
+        double sigma = Math.toRadians(LIMELIGHT_HEADING_SIGMA_DEG) * distanceScale(tagDistanceInches)
+                * (singleTag ? LIMELIGHT_SINGLE_TAG_SCALE : 1);
+        double motion = turnRateRadiansPerSecond * LIMELIGHT_TIMING_SIGMA;
+        return sigma * sigma + motion * motion;
+    }
+
+    private static double distanceScale(double tagDistanceInches) {
+        if (!isFinite(tagDistanceInches) || tagDistanceInches <= 0) {
+            return 1;
+        }
+        return Math.max(LIMELIGHT_MIN_DISTANCE_SCALE,
+                Math.min(LIMELIGHT_MAX_DISTANCE_SCALE, tagDistanceInches / LIMELIGHT_REFERENCE_DISTANCE));
+    }
+
+    // Estimated Pedro heading this many seconds ago (for a Limelight image taken then), from the history
+    public double headingSecondsAgo(double seconds) {
+        poseAt(elapsedSeconds - Math.max(0.0, seconds));
+        return toPedroHeading(pastHeading);
+    }
+
+    // Makes the estimate less certain, e.g. while the wheels slip or the robot is tilted, so the next Limelight poses
+    // pull it back faster. Variances in square inches and square radians
+    public void addUncertainty(double positionVariance, double headingVariance) {
+        covariance[0] += positionVariance;
+        covariance[4] += positionVariance;
+        covariance[8] += headingVariance;
+    }
+
+    // 1 sigma of the position estimate, inches (the larger of x and y)
+    public double getPositionSigma() {
+        return Math.sqrt(Math.max(covariance[0], covariance[4]));
+    }
+
+    // LIMELIGHT_NONE, _USED, _REJECTED or _RESET for the last update
+    public int getLastLimelightResult() {
+        return lastLimelightResult;
+    }
+
+    private void clearRejected() {
         rejectedPosesInARow = 0;
+        rejectedSumX = 0;
+        rejectedSumY = 0;
+        rejectedSumCos = 0;
+        rejectedSumSin = 0;
     }
 
     // Current estimate without a new measurement
@@ -252,6 +355,7 @@ public final class KalmanPositionFilter {
         if (!hasFieldPose) {
             // First sighting: the odometry-only estimate is in the wrong frame, so take the Limelight pose outright
             resetTo(measuredX, measuredY, measuredHeading, latencySeconds);
+            lastLimelightResult = LIMELIGHT_RESET;
             return;
         }
 
@@ -263,7 +367,7 @@ public final class KalmanPositionFilter {
 
         System.arraycopy(covariance, 0, innovationCovariance, 0, 9);
         for (int i = 0; i < 3; i++) {
-            innovationCovariance[i * 4] += MEASUREMENT_VARIANCE[i];
+            innovationCovariance[i * 4] += measurementVariance[i];
         }
         if (!invert3x3(innovationCovariance, innovationInverse)) {
             return;
@@ -275,13 +379,23 @@ public final class KalmanPositionFilter {
             mahalanobisSquared += residual[i] * weightedResidual[i];
         }
         if (mahalanobisSquared > OUTLIER_GATE) {
+            lastLimelightResult = LIMELIGHT_REJECTED;
             rejectedPosesInARow++;
+            rejectedSumX += residual[0];
+            rejectedSumY += residual[1];
+            rejectedSumCos += Math.cos(residual[2]);
+            rejectedSumSin += Math.sin(residual[2]);
             if (rejectedPosesInARow >= RESET_AFTER_REJECTED_POSES) {
-                resetTo(measuredX, measuredY, measuredHeading, latencySeconds);
+                // Move by the average miss of the rejected poses, not just the last noisy one
+                int n = rejectedPosesInARow;
+                resetTo(pastX + rejectedSumX / n, pastY + rejectedSumY / n,
+                        normalizeRadians(pastHeading + Math.atan2(rejectedSumSin, rejectedSumCos)), latencySeconds);
+                lastLimelightResult = LIMELIGHT_RESET;
             }
             return;
         }
-        rejectedPosesInARow = 0;
+        clearRejected();
+        lastLimelightResult = LIMELIGHT_USED;
 
         // K = P S^-1, then x += K r and P = (I - K) P (I - K)^T + K R K^T
         multiply3x3(covariance, innovationInverse, gain);
@@ -298,7 +412,7 @@ public final class KalmanPositionFilter {
             for (int col = 0; col < 3; col++) {
                 double sum = 0.0;
                 for (int k = 0; k < 3; k++) {
-                    sum += gain[row * 3 + k] * MEASUREMENT_VARIANCE[k] * gain[col * 3 + k];
+                    sum += gain[row * 3 + k] * measurementVariance[k] * gain[col * 3 + k];
                 }
                 newCovariance[row * 3 + col] += sum;
             }
@@ -310,9 +424,9 @@ public final class KalmanPositionFilter {
     private void resetTo(double measuredX, double measuredY, double measuredHeading, double latencySeconds) {
         poseAt(elapsedSeconds - latencySeconds);
         applyCorrection(pastX, pastY, measuredX - pastX, measuredY - pastY, normalizeRadians(measuredHeading - pastHeading));
-        setCovariance(LIMELIGHT_POSITION_VARIANCE, LIMELIGHT_HEADING_VARIANCE);
+        setCovariance(measurementVariance[0], measurementVariance[2]);
         hasFieldPose = true;
-        rejectedPosesInARow = 0;
+        clearRejected();
     }
 
     // Moves the corrected pose by (deltaX, deltaY, deltaHeading) and carries the current estimate and the history along

@@ -3,7 +3,7 @@ package org.firstinspires.ftc.teamcode;
 import com.qualcomm.robotcore.hardware.Gamepad;
 
 // Keeps how many balls are in the robot. Only g2 adds balls (by hand), shots take them away automatically
-// (ShotCounter counted 88 of 88 in testing). g1 buzzes when the count drops to 0, time to go intake.
+// (ShotCounter counted 60 of 60 in the two tests where the balls fed were known). g1 buzzes when the count drops to 0, time to go intake.
 // The count stays at MAX_BALLS until g2 raises it past MAX_BALLS by hand, after that it has no top
 // until g2 presses dpad left at 0
 public class BallCounter {

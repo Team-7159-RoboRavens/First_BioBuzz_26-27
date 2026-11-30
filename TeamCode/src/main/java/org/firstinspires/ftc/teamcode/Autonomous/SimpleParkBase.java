@@ -28,14 +28,14 @@ public abstract class SimpleParkBase extends OpMode {
     protected static final double RIGHT_PARK_FROM_START = 35.9551282051282;
 
     // Blue starts with its back on the x = 144 (park) wall and its side on the y = 0 wall, facing -x
-    protected static final Pose BLUE_START = new Pose(
+    public static final Pose BLUE_START = new Pose(
             144 - WALL_INSET - ROBOT_BACK,
             WALL_INSET + ROBOT_WIDTH / 2,
             Math.toRadians(180));
     protected static final Pose BLUE_LEFT_PARK = bluePark(BLUE_START.y() + LEFT_PARK_FROM_START);
     protected static final Pose BLUE_RIGHT_PARK = bluePark(BLUE_START.y() + RIGHT_PARK_FROM_START);
     // Red is Blue rotated 180 deg about (72, 72)
-    protected static final Pose RED_START = toRed(BLUE_START);
+    public static final Pose RED_START = toRed(BLUE_START);
     protected static final Pose RED_LEFT_PARK = toRed(BLUE_LEFT_PARK);
     protected static final Pose RED_RIGHT_PARK = toRed(BLUE_RIGHT_PARK);
 
