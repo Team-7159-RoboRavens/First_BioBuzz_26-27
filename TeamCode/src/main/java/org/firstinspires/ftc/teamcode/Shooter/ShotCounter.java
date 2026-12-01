@@ -71,7 +71,10 @@ public class ShotCounter {
         }
         lastTime = time;
         double targetRPM = smoothTarget;
-        if (!atSpeed || targetRPM <= 0) {
+        // While the target falls fast the flywheel slowing down to it looks like a dip. StrafeShootTest 2026-11-30
+        // (target 234 to 186 in 0.1 s) counted a ball there that never left, so the test stopped before the last ball
+        boolean targetFalling = rawTargetRPM < smoothTarget - DIP_RPM;
+        if (!atSpeed || targetRPM <= 0 || targetFalling) {
             armed = false;
             dipStart = -1;
             return;

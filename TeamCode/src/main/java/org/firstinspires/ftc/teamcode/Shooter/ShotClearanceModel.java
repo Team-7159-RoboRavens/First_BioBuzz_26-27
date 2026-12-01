@@ -5,12 +5,16 @@ package org.firstinspires.ftc.teamcode.Shooter;
 // robot's speed is added to the ball. Opening shape from the official field CAD, for the raised CELL on the robot's side.
 // Works in a frame where our HIVE is at +x and the robot is on the +y side, other cases are mirrored into it.
 public class ShotClearanceModel {
-    // ---------------- Tuning: ball flight (fitted to the RPM table, 2026-11-28) ----------------
+    // ---------------- Tuning: ball flight (fitted to the RPM table 2026-11-28, refit 2026-11-30) ----------------
     // Ball speed leaving the shooter for each RPM, in/s, and its angle up from flat
-    public static double BALL_SPEED_PER_RPM = 1.15;
+    // Refit from 17 standing teleop shots at 37-65 in (2026-11-30): at 1.15 / DRAG 0.00122 the model aimed every shot
+    // 7 in above the lip, but they went in at the top center (37-50 in) or hit the top bar (54-65 in). Fitting speed
+    // and drag to that put the logged shots within 0.6 in rms of what was watched, and cut the model's RPM 5-11
+    public static double BALL_SPEED_PER_RPM = 1.156;
     public static double LAUNCH_ANGLE_DEG = 72;
-    // Air drag, 1/in: 0.00122 is a 2.8 in, 0.055 lb ball with a drag coefficient of 0.5
-    public static double DRAG = 0.00122;
+    // Air drag, 1/in: 0.00122 is a 2.8 in, 0.055 lb ball with a drag coefficient of 0.5. The refit gave 0.00037: far
+    // shots carried further than that drag allows
+    public static double DRAG = 0.00037;
     // Backspin lift, 1/in, pushes up across the ball's path. 0 turns it off
     public static double LIFT = 0.0008;
     // Height the ball leaves the shooter, inches off the floor (ball center at the hood's end, robot CAD)
@@ -39,9 +43,11 @@ public class ShotClearanceModel {
     // Grid spacing of that first search, then RPM and heading are solved together from its best point
     public static double RPM_GRID = 8;
     public static double YAW_GRID_DEG = 3;
-    // Solved this closely, RPM and degrees
-    public static double RPM_TOLERANCE = 0.15;
-    public static double YAW_TOLERANCE_DEG = 0.06;
+    // Solved this closely, RPM and degrees. Were 0.15 / 0.06, much finer than the flywheel (+-3 RPM) or the turn can
+    // hold. Replay of 2101 logged loops (2026-11-30): simulated shots per loop 35 -> 25, answers moved 0.26 RPM and
+    // 0.12 deg on average, average gap to the rim 2.19 -> 2.17 in
+    public static double RPM_TOLERANCE = 0.5;
+    public static double YAW_TOLERANCE_DEG = 0.2;
     // Most simulated shots per loop when starting from the last answer, and when starting over
     public static int MAX_WARM_SHOTS = 40;
     public static int MAX_COLD_SHOTS = 70;
@@ -86,10 +92,22 @@ public class ShotClearanceModel {
     // One degree of heading moves the ball about as much as 1 / 0.7 RPM, so the search steps both alike
     private static final double YAW_UNIT_DEG = 0.7;
 
+    // Next solve starts over instead of from the last answer (after solves somewhere else, like building a table)
+    public static void forget() {
+        haveLast = false;
+    }
+
     // (x, y) = shooter when the ball leaves, Pedro inches. (vx, vy) = its field speed then, in/s, robot speed plus turning.
     // rpmGuess and yawGuess = table RPM and plain aim heading (radians) to search around
     public static Result solve(double x, double y, double vx, double vy,
                                double rpmGuess, double yawGuess, boolean red) {
+        return solve(x, y, vx, vy, rpmGuess, yawGuess, red, RPM_SEARCH);
+    }
+
+    // rpmSearch = how far either side of rpmGuess the first grid looks, RPM. Smaller when rpmGuess is already the
+    // model's own RPM (from ShotCalculator's model table), so starting over takes fewer simulated shots
+    public static Result solve(double x, double y, double vx, double vy,
+                               double rpmGuess, double yawGuess, boolean red, double rpmSearch) {
         // Mirror so our HIVE is at +x and the robot is on +y
         double sx = red ? -1 : 1;
         boolean plusSide = y >= 72;
@@ -115,7 +133,7 @@ public class ShotClearanceModel {
             // Coarse grid of RPM and heading, then both solved together from its best point
             double rpm = rpmGuess, yawSteps = 0, best = -1e9;
             double yawRange = YAW_SEARCH_DEG / YAW_UNIT_DEG, yawGrid = YAW_GRID_DEG / YAW_UNIT_DEG;
-            for (double r = rpmGuess - RPM_SEARCH; r <= rpmGuess + RPM_SEARCH + 1e-9; r += RPM_GRID) {
+            for (double r = rpmGuess - rpmSearch; r <= rpmGuess + rpmSearch + 1e-9; r += RPM_GRID) {
                 for (double w = -yawRange; w <= yawRange + 1e-9; w += yawGrid) {
                     double c = score(r, guessYaw + w * yawUnit);
                     if (c > best) { best = c; rpm = r; yawSteps = w; }

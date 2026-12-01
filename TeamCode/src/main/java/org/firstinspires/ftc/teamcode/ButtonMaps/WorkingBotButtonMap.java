@@ -82,6 +82,16 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double WIGGLE_LEG_TIMEOUT = 0.5;
 
     // ---------------- Tuning: shooter ----------------
+    // Runs the clearance model only while RT / LT is held. It was 9 ms of a 36 ms loop (p90 24 ms, teleop
+    // 2026-11-30) every loop. Otherwise the RPM comes from ShotCalculator's model RPM table. False = every loop
+    public static boolean MODEL_ONLY_WHILE_AIMING = true;
+    // While aiming, the model runs every this many loops. 1 = every loop
+    // Replay (2026-11-30) with 2: on the loops in between, the ball's smallest gap to the opening's edge shrank 0.08 in
+    // (median), 0.41 (p90), 1.09 at worst (fast strafing and turning). Kept at 1: the aim matters more than the time
+    public static int MODEL_EVERY_LOOPS = 1;
+    // False = only the lines a driver needs (shot, modes, balls), set by the match teleops
+    public boolean debugTelemetry = true;
+    private int modelLoop = 0;
     // RPM used with dpad up (the old fixed value), and when the automatic RPM can't be worked out
     public static double FIXED_RPM = 192;
 
@@ -222,6 +232,15 @@ public class WorkingBotButtonMap extends PinpointBM {
         Pose autoEndPose = TeleOpData.autoEndPose;
         Pose startPose = autoEndPose != null ? autoEndPose : (red ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START);
         positionFilter = new KalmanPositionFilter(startPose);
+        // The model's RPM by distance, for when not aiming and as the model's starting guess. Made on the PC
+        // (tools/gen_model_table.ps1). If the settings changed since, it's built here on its own thread (a few seconds,
+        // the tested table is used until then)
+        if (ShotCalculator.USE_CLEARANCE_MODEL) {
+            ShotCalculator.loadOrBuildModelTable();
+            if (ShotCalculator.isSavedTableStale()) {
+                telemetry.addLine("RPM table out of date, building it now. Run tools/gen_model_table.ps1 and upload");
+            }
+        }
         DcMotorEx[] motors = r.getDriveMotors();
         boolean allMotors = true;
         for (DcMotorEx m : motors) {
@@ -250,9 +269,14 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     @Override
     public MotorPowers getPowers() {
+        long startNanos = System.nanoTime();
         robot.pinpointUpdate();
         readPinpoint();
+        long pinpointNanos = System.nanoTime();
         KalmanPositionFilter.FieldPosition position = updatePosition();
+        long positionNanos = System.nanoTime();
+        maxPinpointMs = Math.max(maxPinpointMs, (pinpointNanos - startNanos) / 1e6);
+        maxPositionMs = Math.max(maxPositionMs, (positionNanos - pinpointNanos) / 1e6);
         boolean fieldPoseKnown = positionFilter.hasFieldPose();
 
         if (g2.backWasPressed()) {
@@ -278,6 +302,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         boolean strafeHeld = isStrafeHeld();
         boolean aimHeld = g1.right_trigger > TRIGGER_PRESSED;
         boolean aiming = (strafeHeld || aimHeld) && fieldPoseKnown;
+        lastAiming = aiming;
         if (!strafeHeld || driverTranslating) {
             // Getting back onto the line first once the trigger is held again or the driver lets go
             strafeStage = StrafeStage.APPROACH;
@@ -287,8 +312,19 @@ public class WorkingBotButtonMap extends PinpointBM {
             strafeDirection = -strafeDirection;
         }
 
+        long aimStartNanos = System.nanoTime();
+        // The clearance model only while aiming: otherwise the heading isn't used, and the model RPM table (built at
+        // init) gives the RPM, also for shooting without aiming
+        boolean wantModel = ShotCalculator.USE_CLEARANCE_MODEL && (aiming || !MODEL_ONLY_WHILE_AIMING);
+        // Every MODEL_EVERY_LOOPS loops, the loops in between reuse its last correction on this loop's plain aim
+        boolean useModel = wantModel && (modelLoop++ % Math.max(1, MODEL_EVERY_LOOPS) == 0);
         shot = fieldPoseKnown ? ShotCalculator.solve(position.xInches, position.yInches, position.headingRadians,
-                velX, velY, accelX, accelY, turnRate, red) : null;
+                velX, velY, accelX, accelY, turnRate, red, useModel, wantModel && !useModel) : null;
+        if (!wantModel) {
+            // Run it on the first loop of the next aim
+            modelLoop = 0;
+        }
+        maxAimMs = Math.max(maxAimMs, (System.nanoTime() - aimStartNanos) / 1e6);
         boolean shotValid = shot != null && shot.valid;
         double headingError = shotValid
                 ? Math.IEEEremainder(shot.heading - position.headingRadians, 2 * Math.PI) : 0;
@@ -315,29 +351,38 @@ public class WorkingBotButtonMap extends PinpointBM {
             rotate = getAimRotationPower(headingError, shot.headingRate);
         }
 
-        telemetry.addData("Field pose", "known(%b) x(%.1f) y(%.1f) heading(%.1f deg)", fieldPoseKnown,
-                position.xInches, position.yInches, Math.toDegrees(position.headingRadians));
+        if (debugTelemetry) {
+            telemetry.addData("Field pose", "known(%b) x(%.1f) y(%.1f) heading(%.1f deg)", fieldPoseKnown,
+                    position.xInches, position.yInches, Math.toDegrees(position.headingRadians));
+        }
         if (shotValid) {
             telemetry.addData("Shot", "dist %.1f in, rpm %.0f, aim err %.1f deg",
                     shot.distance, shot.rpm, Math.toDegrees(headingError));
-            telemetry.addData("Moving shot", "opening %.1f in, air %.2f s, aim turns %.0f deg/s, robot %.0f deg/s",
-                    shot.openingDistance, shot.flightTime, Math.toDegrees(shot.headingRate), Math.toDegrees(turnRate));
-            if (ShotCalculator.USE_CLEARANCE_MODEL) {
-                telemetry.addData("Clearance model", "%s, gap %.1f in", shot.fromModel ? "aiming" : "no shot, table",
-                        shot.clearance);
+            if (debugTelemetry) {
+                telemetry.addData("Moving shot", "opening %.1f in, air %.2f s, aim turns %.0f deg/s, robot %.0f deg/s",
+                        shot.openingDistance, shot.flightTime, Math.toDegrees(shot.headingRate), Math.toDegrees(turnRate));
+            }
+            if (debugTelemetry && ShotCalculator.USE_CLEARANCE_MODEL) {
+                String table = ShotCalculator.isModelTableBuilding() ? "building (out of date, run the table script)"
+                        : ShotCalculator.isTableFromFile() ? "from PC"
+                        : ShotCalculator.isModelTableBuilt() ? "built here (out of date, run the table script)" : "none";
+                String mode = shot.fromModel ? "aiming" : useModel ? "no shot, table" : "not aiming, table";
+                telemetry.addData("Clearance model", "%s, gap %.1f in, RPM table %s", mode, shot.clearance, table);
             }
         } else {
             telemetry.addData("Shot", "none");
         }
         telemetry.addData("Modes", "rpm %s%s", getRPMModeName(),
                 relocalizing ? ", RELOCALIZING" : "");
-        telemetry.addData("Position", "sd %.2f in, wheels vs pods %.1f in/s%s", positionFilter.getPositionSigma(),
-                slipDetector.getDifference(), slipDetector.isSlipping() ? ", SLIPPING" : "");
-        if (imu != null) {
-            telemetry.addData("Tilt", "%.1f deg%s", tiltDeg, tilted ? ", TILTED (Limelight skipped)" : "");
+        if (debugTelemetry) {
+            telemetry.addData("Position", "sd %.2f in, wheels vs pods %.1f in/s%s", positionFilter.getPositionSigma(),
+                    slipDetector.getDifference(), slipDetector.isSlipping() ? ", SLIPPING" : "");
+            if (imu != null) {
+                telemetry.addData("Tilt", "%.1f deg%s", tiltDeg, tilted ? ", TILTED (Limelight skipped)" : "");
+            }
+            telemetry.addData("Loop", "%.1f ms, avg %.1f ms, max %.1f ms",
+                    loopSeconds * 1000, averageLoopSeconds * 1000, shownMaxLoopSeconds * 1000);
         }
-        telemetry.addData("Loop", "%.1f ms, avg %.1f ms, max %.1f ms",
-                loopSeconds * 1000, averageLoopSeconds * 1000, shownMaxLoopSeconds * 1000);
 
         // Translation: the driver always wins, then the wiggle, otherwise strafe while LT is held
         boolean wiggleHeld = g1.left_bumper && !driverTranslating;
@@ -433,8 +478,67 @@ public class WorkingBotButtonMap extends PinpointBM {
         return -ccw;
     }
 
+    // ---------------- Tuning: radial strafe (tests only) ----------------
+    // Instead of along the strafe line, back and forth straight toward and away from our CELL, at the HIVE's x.
+    // Robot center distance from the CELL at the near and far ends, inches (farther hits the wall), and the power
+    public static double RADIAL_NEAR = 26;
+    public static double RADIAL_FAR = 48;
+    public static double RADIAL_POWER = 0.6;
+    // Where it sits for the hold at the end, inches from the CELL
+    public static double RADIAL_HOLD = 37;
+
+    // Inches to the nearer end of the strafe (or radial) line, for tests that only feed near or away from the ends.
+    // NaN until strafing
+    private double lastEndDistance = Double.NaN;
+    public double getEndDistance() { return lastEndDistance; }
+    public double getAccelX() { return accelX; }
+    public double getAccelY() { return accelY; }
+
+    // True = LT drives toward and away from the CELL (RADIAL_ settings) instead of along the strafe line. Tests only
+    protected boolean isRadialStrafe() { return false; }
+
+    // Back and forth straight toward and away from our CELL. Same stages as the strafe
+    private void setRadialFieldPower(KalmanPositionFilter.FieldPosition position) {
+        double hiveX = 72 + (red ? -ShotCalculator.HIVE_X_FROM_CENTER : ShotCalculator.HIVE_X_FROM_CENTER);
+        double side = position.yInches >= 72 ? 1 : -1;
+        double cellY = 72 + side * ShotCalculator.CELL_Y_FROM_CENTER;
+        double nearY = cellY + side * RADIAL_NEAR;
+        double farY = cellY + side * RADIAL_FAR;
+        double minY = Math.min(nearY, farY);
+        double maxY = Math.max(nearY, farY);
+        double holdX = getStrafeHoldX();
+        double targetY = !Double.isNaN(holdX) ? cellY + side * RADIAL_HOLD
+                : Math.max(minY, Math.min(maxY, position.yInches));
+        if (strafeStage == StrafeStage.APPROACH || !Double.isNaN(holdX)) {
+            double errorX = hiveX - position.xInches;
+            double errorY = targetY - position.yInches;
+            double distance = Math.hypot(errorX, errorY);
+            double tolerance = Double.isNaN(holdX) ? APPROACH_TOLERANCE : HOLD_TOLERANCE;
+            if (distance > tolerance || !Double.isNaN(holdX)) {
+                double power = distance < tolerance ? 0 : Math.min(APPROACH_MAX_POWER, distance * APPROACH_KP);
+                fieldPowerX = distance > 0 ? errorX / distance * power : 0;
+                fieldPowerY = distance > 0 ? errorY / distance * power : 0;
+                return;
+            }
+            strafeStage = StrafeStage.STRAFE;
+            strafeDirection = (maxY - position.yInches) > (position.yInches - minY) ? 1 : -1;
+        }
+        if (strafeDirection > 0 && position.yInches >= maxY - END_TOLERANCE) {
+            strafeDirection = -1;
+        } else if (strafeDirection < 0 && position.yInches <= minY + END_TOLERANCE) {
+            strafeDirection = 1;
+        }
+        lastEndDistance = Math.min(position.yInches - minY, maxY - position.yInches);
+        fieldPowerY = strafeDirection * RADIAL_POWER;
+        fieldPowerX = Math.max(-0.5, Math.min(0.5, (hiveX - position.xInches) * LINE_KP));
+    }
+
     // Sets the field (x, y) power: get onto the strafe line as fast as possible, then go back and forth along it
     private void setStrafeFieldPower(KalmanPositionFilter.FieldPosition position) {
+        if (isRadialStrafe()) {
+            setRadialFieldPower(position);
+            return;
+        }
         double hiveX = 72 + (red ? -ShotCalculator.HIVE_X_FROM_CENTER : ShotCalculator.HIVE_X_FROM_CENTER);
         double side = position.yInches >= 72 ? 1 : -1;
         double lineY = 72 + side * STRAFE_LINE_DISTANCE;
@@ -475,6 +579,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         } else if (strafeDirection < 0 && position.xInches <= minX + END_TOLERANCE) {
             strafeDirection = 1;
         }
+        lastEndDistance = Math.min(position.xInches - minX, maxX - position.xInches);
         fieldPowerX = strafeDirection * STRAFE_POWER;
         fieldPowerY = Math.max(-0.5, Math.min(0.5, (lineY - position.yInches) * LINE_KP));
     }
@@ -586,7 +691,11 @@ public class WorkingBotButtonMap extends PinpointBM {
                 }
             }
         }
+        long limelightDoneNanos = System.nanoTime();
+        maxLimelightMs = Math.max(maxLimelightMs, (limelightDoneNanos - now) / 1e6);
         updateSlip(deltaTimeSeconds);
+        long slipDoneNanos = System.nanoTime();
+        maxSlipMs = Math.max(maxSlipMs, (slipDoneNanos - limelightDoneNanos) / 1e6);
         if (tilted && deltaTimeSeconds > 0) {
             positionFilter.addUncertainty(TILT_VARIANCE_PER_SECOND * deltaTimeSeconds, 0);
         }
@@ -605,6 +714,7 @@ public class WorkingBotButtonMap extends PinpointBM {
             position = positionFilter.getPosition();
         }
         updateVelocity(position.headingRadians, deltaTimeSeconds);
+        maxFilterMs = Math.max(maxFilterMs, (System.nanoTime() - slipDoneNanos) / 1e6);
         return position;
     }
 
@@ -686,6 +796,24 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     protected boolean isShootHeld() {
         return g1.right_bumper;
+    }
+
+    // Slowest time in each part of getPowers() since the last call, ms: Pinpoint read, position filter (with the
+    // Limelight), shot solve. Fills out and starts over, for the teleop log
+    private double maxPinpointMs, maxPositionMs, maxAimMs, maxLimelightMs, maxSlipMs, maxFilterMs;
+    // RT or LT held with a known field position, so the robot turns to the shot heading
+    private boolean lastAiming = false;
+    public boolean isAiming() { return lastAiming; }
+    public void takeSectionMaxMs(double[] out) {
+        out[0] = maxPinpointMs;
+        out[1] = maxPositionMs;
+        out[2] = maxAimMs;
+        if (out.length >= 6) {
+            out[3] = maxLimelightMs;
+            out[4] = maxSlipMs;
+            out[5] = maxFilterMs;
+        }
+        maxPinpointMs = maxPositionMs = maxAimMs = maxLimelightMs = maxSlipMs = maxFilterMs = 0;
     }
 
     // This loop's values, for StrafeShootTest's log

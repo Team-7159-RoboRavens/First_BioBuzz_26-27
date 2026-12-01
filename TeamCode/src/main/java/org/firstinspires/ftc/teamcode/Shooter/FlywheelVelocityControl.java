@@ -18,7 +18,15 @@ public class FlywheelVelocityControl {
     public static double MAX_TARGET_ACCEL = 60;
 
     // ---------------- Tuning: shot recovery / spin up ----------------
-    // More than this many RPM under the target = full power until it's back within BOOST_EXIT_RPM
+    // Power per RPM of error on top of the feedforward, between BRAKE_POWER and MAX_POWER. A ball's 26 RPM dip still
+    // gets full power, but it eases off near the target instead of switching between full power and the brake.
+    // The switching held within 2 RPM at 9-12 ms loops (2026-11-27) but swung 166-200 RPM while strafing at 26-80 ms
+    // loops with no balls (StrafeShootTest 2026-11-30): each reading is late, so it overshoots into the other side.
+    // Sim of that (motor +-15%, 30-120 ms reading delay, 9-100 ms loops): 0.03 stays within 5.4 RPM where the
+    // switching swung up to 75, and recovers just as fast (0.30 s worst, 0.15 s typical). 0.04 fails at the slowest
+    // loops. 0 = the old switching below (BOOST_ / BRAKE_ENTER / EXIT)
+    public static double RECOVERY_KP = 0.03;
+    // RECOVERY_KP 0 only: more than this many RPM under the target = full power until it's back within BOOST_EXIT_RPM
     public static double BOOST_ENTER_RPM = 10;
     // Stops full power this many RPM before the target, the flywheel keeps speeding up for a moment after
     // (reading lag). Raise it if it overshoots after a shot, lower it if it stalls short of the target
@@ -80,6 +88,21 @@ public class FlywheelVelocityControl {
         lastTarget = targetRPM;
 
         double error = targetRPM - rpm;
+        lastFeedforward = (KS + KV * targetRPM + KA * targetAccel) / volts;
+        if (RECOVERY_KP > 0) {
+            if (Math.abs(error) < I_ZONE_RPM) {
+                integral += KI * error * dt;
+                integral = Math.max(-MAX_I_POWER, Math.min(MAX_I_POWER, integral));
+            }
+            double low = BRAKE_POWER < 0 ? BRAKE_POWER : MIN_POWER;
+            double power = lastFeedforward + RECOVERY_KP * error + integral;
+            power = Math.max(low, Math.min(MAX_POWER, power));
+            // For the test logs: at full power counts as boosting, below 0 as braking
+            boosting = power >= MAX_POWER;
+            braking = power < 0;
+            lastPower = power;
+            return power;
+        }
         if (error > BOOST_ENTER_RPM) {
             boosting = true;
         } else if (error < BOOST_EXIT_RPM) {
@@ -91,7 +114,6 @@ public class FlywheelVelocityControl {
             braking = false;
         }
 
-        lastFeedforward = (KS + KV * targetRPM + KA * targetAccel) / volts;
         double power;
         if (boosting) {
             power = MAX_POWER;

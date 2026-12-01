@@ -42,8 +42,10 @@ public class ShotCalculator {
     public static double MAX_OPENING_SHIFT = 3;
     // Turns every shot this many degrees counterclockwise, for a shooter that pulls to one side
     // 5.71 deg was tuned with the old shooter / Limelight offsets, which put the shooter 1.15 in right of where it is
-    // (as the Limelight sees it), that aimed another 1.4 deg left at 45 in. 7.1 keeps the same teleop aim
-    public static double AIM_TRIM_DEG = 7.1;
+    // (as the Limelight sees it), that aimed another 1.4 deg left at 45 in. 7.1 kept the same teleop aim, but on
+    // 2026-11-30 teleop shots at 7.1 landed about 4 in left at 40 in (atan(4 / 40) = 5.7 deg), so 1.4 was tried,
+    // then 0 after the next teleop run
+    public static double AIM_TRIM_DEG = 0;
 
     // ---------------- Tuning: shooting while moving ----------------
     // Seconds from deciding to shoot until the ball leaves. The robot's position and speed are predicted this far ahead
@@ -97,6 +99,34 @@ public class ShotCalculator {
      */
     public static Shot solve(double x, double y, double heading,
                              double vx, double vy, double ax, double ay, double omega, boolean red) {
+        return solve(x, y, heading, vx, vy, ax, ay, omega, red, USE_CLEARANCE_MODEL);
+    }
+
+    // useModel false = the table RPM and plain aim only, much cheaper (the model simulates up to 70 shots, about 9 ms
+    // a loop on the Control Hub). Teleop skips it while not aiming, when only the RPM is used to keep the flywheel ready
+    public static Shot solve(double x, double y, double heading,
+                             double vx, double vy, double ax, double ay, double omega, boolean red, boolean useModel) {
+        return solve(x, y, heading, vx, vy, ax, ay, omega, red, useModel, false);
+    }
+
+    // The clearance model's last correction (RPM from its starting guess, heading from the plain aim), for
+    // reuseLastModel. Only for teleop's single thread
+    public static double MODEL_REUSE_SECONDS = 0.15;
+    private static boolean lastModelValid = false, lastModelRed = false;
+    private static double lastModelRpmOffset, lastModelYawOffset, lastModelClearance = Double.NaN;
+    private static long lastModelNanos = 0;
+
+    // reuseLastModel (with useModel false): applies the model's last correction to this call's plain aim if it was
+    // made less than MODEL_REUSE_SECONDS ago, so teleop can run the model every other loop
+    public static Shot solve(double x, double y, double heading, double vx, double vy, double ax, double ay,
+                             double omega, boolean red, boolean useModel, boolean reuseLastModel) {
+        Thread me = Thread.currentThread();
+        Thread building = builder;
+        Thread background = buildThread;
+        boolean isBuilder = building == me;
+        if ((building != null && !isBuilder) || (background != null && background != me)) {
+            useModel = false;
+        }
         Shot shot = new Shot();
         double delay = RELEASE_DELAY;
         double accelX = ax * ACCELERATION_COMPENSATION;
@@ -164,19 +194,46 @@ public class ShotCalculator {
         shot.headingRate = (centerDy * moveVx - centerDx * moveVy) / (centerDistance * centerDistance);
 
         double rpm = tableRPM(distance) + RPM_OFFSET;
-        if (USE_CLEARANCE_MODEL) {
-            // Shooter position once the robot has turned to the plain aim
-            double aimCos = Math.cos(aimShooterHeading), aimSin = Math.sin(aimShooterHeading);
-            double modelX = releaseX + SHOOTER_FORWARD * aimCos - SHOOTER_LEFT * aimSin;
-            double modelY = releaseY + SHOOTER_FORWARD * aimSin + SHOOTER_LEFT * aimCos;
+        // Shooter position once the robot has turned to the plain aim
+        double aimCos = Math.cos(aimShooterHeading), aimSin = Math.sin(aimShooterHeading);
+        double modelX = releaseX + SHOOTER_FORWARD * aimCos - SHOOTER_LEFT * aimSin;
+        double modelY = releaseY + SHOOTER_FORWARD * aimSin + SHOOTER_LEFT * aimCos;
+        boolean haveTable = USE_CLEARANCE_MODEL && modelTable != null && !isBuilder;
+        if (haveTable) {
+            // The model's own standing RPM from the table built at init: used as is when not aiming (instead of the
+            // tested table, 3-9 RPM above the refit model), and as the model's starting guess when aiming
+            double offAngle = Math.toDegrees(Math.atan2(Math.abs(aimX - modelX), Math.abs(aimY - modelY)));
+            rpm = modelTableRPM(distance, offAngle) + RPM_OFFSET;
+        }
+        if (useModel) {
+            // The table is for standing still, so the search widens with speed
+            double rpmSearch = haveTable && MODEL_TABLE_RPM_SEARCH > 0
+                    ? Math.min(ShotClearanceModel.RPM_SEARCH,
+                            MODEL_TABLE_RPM_SEARCH + MODEL_TABLE_SEARCH_PER_SPEED * length(releaseVx, releaseVy))
+                    : ShotClearanceModel.RPM_SEARCH;
+            double guess = rpm - RPM_OFFSET;
             ShotClearanceModel.Result model = ShotClearanceModel.solve(modelX, modelY, releaseVx, releaseVy,
-                    rpm - RPM_OFFSET, aimShooterHeading, red);
+                    guess, aimShooterHeading, red, rpmSearch);
             shot.clearance = model.clearance;
             if (model.valid) {
                 shot.fromModel = true;
                 rpm = model.rpm + RPM_OFFSET;
                 shot.heading = model.yaw + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
             }
+            // Kept so the next call can reuse the model's correction instead of running it again
+            lastModelValid = model.valid;
+            lastModelRpmOffset = model.valid ? model.rpm - guess : 0;
+            lastModelYawOffset = model.valid ? Math.IEEEremainder(model.yaw - aimShooterHeading, 2 * Math.PI) : 0;
+            lastModelClearance = model.clearance;
+            lastModelRed = red;
+            lastModelNanos = System.nanoTime();
+        } else if (reuseLastModel && lastModelValid && lastModelRed == red
+                && System.nanoTime() - lastModelNanos < MODEL_REUSE_SECONDS * 1e9) {
+            // The model's last correction from the guess RPM and plain aim, on this loop's plain aim
+            rpm += lastModelRpmOffset;
+            shot.heading = aimShooterHeading + lastModelYawOffset + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
+            shot.clearance = lastModelClearance;
+            shot.fromModel = true;
         }
         shot.rpm = Math.max(MIN_RPM, Math.min(MAX_RPM, rpm));
         shot.distance = distance;
@@ -185,6 +242,216 @@ public class ShotCalculator {
         shot.aimY = aimY;
         shot.valid = true;
         return shot;
+    }
+
+    // ---------------- Model RPM table (built at init) ----------------
+    // Robot center distances from the CELL and angles off straight in front it is built at, inches and degrees.
+    // The model's standing RPM changes 1.4-4.4 RPM from straight on to 45 deg to the side, so the angle is kept
+    public static double[] MODEL_TABLE_DISTANCES = {24, 30, 36, 42, 48, 54, 60, 66, 72, 80, 90, 100};
+    public static double[] MODEL_TABLE_ANGLES = {0, 20, 40, 60};
+    // With the table built, the model starts its search this many RPM either side of the table's RPM instead of
+    // ShotClearanceModel.RPM_SEARCH. 0 = the full search. Replay of 2101 logged loops (2026-11-30): simulated shots per
+    // loop avg 49 -> 34, p90 110 -> 50, max 148 -> 92. Average gap to the rim the same (2.7 in). 58 borderline loops
+    // found a shot they didn't before, 16 lost one
+    public static double MODEL_TABLE_RPM_SEARCH = 8;
+    // Plus this many RPM per in/s of robot speed. 0.5 cost more and lost as many borderline shots, so 0
+    public static double MODEL_TABLE_SEARCH_PER_SPEED = 0;
+    // [angle][side 0 / 1][distance] = {shot distance, rpm}, null until buildModelTable()
+    private static volatile double[][][][] modelTable = null;
+    // The thread inside buildModelTable(), null otherwise. Its solves use the full model with the full search (not
+    // an older table), every other thread's solves skip the model, since the model keeps state between solves
+    private static volatile Thread builder = null;
+
+    // Fills the model RPM table: the clearance model's RPM standing still and facing the CELL, both sides of straight
+    // on, averaged. About 100 model solves, call at init (not in a loop). Uses the model settings at that moment
+    public static synchronized void buildModelTable() {
+        builder = Thread.currentThread();
+        try {
+            fillModelTable();
+        } finally {
+            builder = null;
+        }
+    }
+
+    private static void fillModelTable() {
+        double[] dists = MODEL_TABLE_DISTANCES;
+        double[] angles = MODEL_TABLE_ANGLES;
+        double[][][][] table = new double[angles.length][2][dists.length][2];
+        // Blue, robot on the low side. Red and the other side are mirror images in the model
+        double cellX = 72 + HIVE_X_FROM_CENTER;
+        double cellY = 72 - CELL_Y_FROM_CENTER;
+        for (int a = 0; a < angles.length; a++) {
+            for (int side = 0; side < 2; side++) {
+                double angle = Math.toRadians(angles[a]) * (side == 0 ? 1 : -1);
+                for (int d = 0; d < dists.length; d++) {
+                    double x = cellX + dists[d] * Math.sin(angle);
+                    double y = cellY - dists[d] * Math.cos(angle);
+                    double heading = Math.atan2(cellY - y, cellX - x) + PEDRO_HEADING_OFFSET;
+                    // Twice: the first turns the robot to the model's aim, the second solves from there
+                    Shot shot = solve(x, y, heading, 0, 0, 0, 0, 0, false, true);
+                    if (shot.valid) {
+                        shot = solve(x, y, shot.heading, 0, 0, 0, 0, 0, false, true);
+                    }
+                    table[a][side][d][0] = shot.valid ? shot.distance : Double.NaN;
+                    table[a][side][d][1] = shot.valid ? shot.rpm - RPM_OFFSET : Double.NaN;
+                }
+            }
+        }
+        ShotClearanceModel.forget();
+        modelTable = table;
+    }
+
+    public static boolean isModelTableBuilt() {
+        return modelTable != null;
+    }
+
+    // True if the table in use came from ModelRpmTableData (made on the PC) and still matches the settings
+    private static volatile boolean tableFromFile = false;
+    // True if ModelRpmTableData was made with different settings than now (run tools/gen_model_table.ps1)
+    private static volatile boolean savedTableStale = false;
+
+    public static boolean isTableFromFile() {
+        return tableFromFile;
+    }
+
+    public static boolean isSavedTableStale() {
+        return savedTableStale;
+    }
+
+    // At init: uses the table made on the PC if it was made with these exact settings (instant), otherwise builds it
+    // in the background like buildModelTableInBackground()
+    public static void loadOrBuildModelTable() {
+        double[][][][] saved = ModelRpmTableData.TABLE;
+        boolean match = saved != null && saved.length == MODEL_TABLE_ANGLES.length
+                && fingerprint().equals(ModelRpmTableData.FINGERPRINT);
+        savedTableStale = !match;
+        if (match) {
+            modelTable = saved;
+            tableFromFile = true;
+            return;
+        }
+        tableFromFile = false;
+        buildModelTableInBackground();
+    }
+
+    // Every setting in this class and ShotClearanceModel that could change the table, as one short code. The two only
+    // used with a finished table are left out
+    public static String fingerprint() {
+        java.util.TreeMap<String, String> values = new java.util.TreeMap<>();
+        for (Class<?> c : new Class<?>[]{ShotCalculator.class, ShotClearanceModel.class}) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                int m = f.getModifiers();
+                if (!java.lang.reflect.Modifier.isPublic(m) || !java.lang.reflect.Modifier.isStatic(m)
+                        || java.lang.reflect.Modifier.isFinal(m)) {
+                    continue;
+                }
+                String name = f.getName();
+                if (name.equals("MODEL_TABLE_RPM_SEARCH") || name.equals("MODEL_TABLE_SEARCH_PER_SPEED")
+                        || name.equals("USE_CLEARANCE_MODEL") || name.equals("MODEL_REUSE_SECONDS")) {
+                    continue;
+                }
+                try {
+                    Object v = f.get(null);
+                    String s;
+                    if (v instanceof double[]) {
+                        s = java.util.Arrays.toString((double[]) v);
+                    } else if (v instanceof Double || v instanceof Integer || v instanceof Boolean) {
+                        s = String.valueOf(v);
+                    } else {
+                        continue;
+                    }
+                    values.put(c.getSimpleName() + "." + name, s);
+                } catch (IllegalAccessException e) {
+                    // public, can't happen
+                }
+            }
+        }
+        // FNV-1a, 64 bit
+        long h = 0xcbf29ce484222325L;
+        for (java.util.Map.Entry<String, String> e : values.entrySet()) {
+            String s = e.getKey() + "=" + e.getValue() + ";";
+            for (int i = 0; i < s.length(); i++) {
+                h ^= s.charAt(i);
+                h *= 0x100000001b3L;
+            }
+        }
+        return Long.toHexString(h);
+    }
+
+    // For the generator: the table just built
+    static double[][][][] getModelTable() {
+        return modelTable;
+    }
+
+    // The background thread from buildModelTableInBackground(), null when not running
+    private static volatile Thread buildThread = null;
+
+    // Builds the table on its own thread (about 2-3 s on the Control Hub), call at init. Does nothing if one is running
+    public static synchronized void buildModelTableInBackground() {
+        if (buildThread != null) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                buildModelTable();
+            } finally {
+                buildThread = null;
+            }
+        }, "ModelRpmTable");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        buildThread = t;
+        t.start();
+    }
+
+    public static boolean isModelTableBuilding() {
+        return buildThread != null;
+    }
+
+    // Model RPM table lookup: along each angle by shot distance, then between the two nearest angles. Falls back to
+    // the tested table if it isn't built
+    public static double modelTableRPM(double distance, double offAngleDeg) {
+        double[][][][] table = modelTable;
+        double[] angles = MODEL_TABLE_ANGLES;
+        if (table == null || table.length != angles.length) {
+            return tableRPM(distance);
+        }
+        int a = 0;
+        while (a < angles.length - 2 && offAngleDeg > angles[a + 1]) {
+            a++;
+        }
+        if (angles.length == 1) {
+            return rayRPM(table[0], distance);
+        }
+        double f = (offAngleDeg - angles[a]) / (angles[a + 1] - angles[a]);
+        f = Math.max(0, Math.min(1, f));
+        return rayRPM(table[a], distance) * (1 - f) + rayRPM(table[a + 1], distance) * f;
+    }
+
+    // Average of the two sides of one angle, each a straight line between its points. Past the ends it follows the
+    // tested table's slope: the model's own slope gets steep far out (280+ RPM past 100 in) where nothing was tested
+    private static double rayRPM(double[][][] ray, double distance) {
+        return (lineRPM(ray[0], distance) + lineRPM(ray[1], distance)) / 2;
+    }
+
+    private static double lineRPM(double[][] points, double distance) {
+        int n = points.length;
+        double first = points[0][0], last = points[n - 1][0];
+        if (!Double.isNaN(first) && distance < first) {
+            return points[0][1] + tableRPM(distance) - tableRPM(first);
+        }
+        if (!Double.isNaN(last) && distance > last) {
+            return points[n - 1][1] + tableRPM(distance) - tableRPM(last);
+        }
+        int i = 0;
+        while (i < n - 2 && distance > points[i + 1][0]) {
+            i++;
+        }
+        double d0 = points[i][0], d1 = points[i + 1][0];
+        if (Double.isNaN(d0) || Double.isNaN(d1) || d1 == d0) {
+            return tableRPM(distance);
+        }
+        return points[i][1] + (points[i + 1][1] - points[i][1]) * (distance - d0) / (d1 - d0);
     }
 
     // RPM from the tested shots table for this distance
