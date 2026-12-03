@@ -87,6 +87,8 @@ public class ShotCalculator {
         public double clearance = Double.NaN;
         // True when the clearance model set the RPM and heading
         public boolean fromModel;
+        // True when the model found no shot this time and the last good correction is held instead (MODEL_HOLD_SECONDS)
+        public boolean modelHeld;
     }
 
     /**
@@ -120,6 +122,22 @@ public class ShotCalculator {
     // made less than MODEL_REUSE_SECONDS ago, so teleop can run the model every other loop
     public static Shot solve(double x, double y, double heading, double vx, double vy, double ax, double ay,
                              double omega, boolean red, boolean useModel, boolean reuseLastModel) {
+        return solve(x, y, heading, vx, vy, ax, ay, omega, red, useModel, reuseLastModel, false);
+    }
+
+    // When the model runs and finds no shot, the heading went back to the plain aim, a 12-20 deg jump that came and
+    // went as the model flickered between "shot" and "no shot". With holdLastModel (teleop only) the last good
+    // correction is kept on this call's plain aim for MODEL_HOLD_SECONDS, then faded out over MODEL_FADE_SECONDS.
+    // 0 and 0 = the old jump
+    public static double MODEL_HOLD_SECONDS = 0.25;
+    public static double MODEL_FADE_SECONDS = 0.25;
+    private static boolean haveHeldModel = false, heldModelRed = false;
+    private static double heldRpmOffset, heldYawOffset;
+    private static long heldModelNanos = 0;
+
+    public static Shot solve(double x, double y, double heading, double vx, double vy, double ax, double ay,
+                             double omega, boolean red, boolean useModel, boolean reuseLastModel,
+                             boolean holdLastModel) {
         Thread me = Thread.currentThread();
         Thread building = builder;
         Thread background = buildThread;
@@ -131,29 +149,16 @@ public class ShotCalculator {
         double delay = RELEASE_DELAY;
         double accelX = ax * ACCELERATION_COMPENSATION;
         double accelY = ay * ACCELERATION_COMPENSATION;
-        // Where the robot is and how fast it goes when the ball leaves
-        double releaseX = x + vx * delay + 0.5 * accelX * delay * delay;
-        double releaseY = y + vy * delay + 0.5 * accelY * delay * delay;
-        double centerVx = (vx + accelX * delay) * VELOCITY_COMPENSATION;
-        double centerVy = (vy + accelY * delay) * VELOCITY_COMPENSATION;
-        double releaseHeading = heading + omega * delay;
+        double[] r = new double[RELEASE_SIZE];
+        release(x, y, heading, vx, vy, ax, ay, omega, r);
+        double releaseX = r[RELEASE_X], releaseY = r[RELEASE_Y];
+        double shooterX = r[SHOOTER_X], shooterY = r[SHOOTER_Y];
+        double releaseVx = r[BALL_VX], releaseVy = r[BALL_VY];
 
         double targetX = 72 + (red ? -HIVE_X_FROM_CENTER : HIVE_X_FROM_CENTER);
         double side = releaseY >= 72 ? 1 : -1;
         double targetY = 72 + side * CELL_Y_FROM_CENTER;
 
-        // Shooter position when the ball leaves
-        double shooterHeading = releaseHeading - PEDRO_HEADING_OFFSET;
-        double cos = Math.cos(shooterHeading);
-        double sin = Math.sin(shooterHeading);
-        double offsetX = SHOOTER_FORWARD * cos - SHOOTER_LEFT * sin;
-        double offsetY = SHOOTER_FORWARD * sin + SHOOTER_LEFT * cos;
-        double shooterX = releaseX + offsetX;
-        double shooterY = releaseY + offsetY;
-        // The ball gets the shooter's speed, not the center's: turning swings the shooter around the center
-        double spin = omega * ROTATION_COMPENSATION;
-        double releaseVx = centerVx - spin * offsetY;
-        double releaseVy = centerVy + spin * offsetX;
         double tanOffAngle = (shooterX - targetX) / Math.max(1, Math.abs(shooterY - targetY));
         double shift = Math.max(-MAX_OPENING_SHIFT, Math.min(MAX_OPENING_SHIFT, OPENING_SHIFT * tanOffAngle));
         double openingX = targetX - shift;
@@ -215,10 +220,31 @@ public class ShotCalculator {
             ShotClearanceModel.Result model = ShotClearanceModel.solve(modelX, modelY, releaseVx, releaseVy,
                     guess, aimShooterHeading, red, rpmSearch);
             shot.clearance = model.clearance;
+            long now = System.nanoTime();
             if (model.valid) {
                 shot.fromModel = true;
                 rpm = model.rpm + RPM_OFFSET;
                 shot.heading = model.yaw + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
+                if (holdLastModel) {
+                    haveHeldModel = true;
+                    heldModelRed = red;
+                    heldRpmOffset = model.rpm - guess;
+                    heldYawOffset = Math.IEEEremainder(model.yaw - aimShooterHeading, 2 * Math.PI);
+                    heldModelNanos = now;
+                }
+            } else if (holdLastModel && haveHeldModel && heldModelRed == red) {
+                // 1 while held, then down to 0 over the fade
+                double age = (now - heldModelNanos) / 1e9;
+                double share = age <= MODEL_HOLD_SECONDS ? 1
+                        : MODEL_FADE_SECONDS > 0 ? 1 - (age - MODEL_HOLD_SECONDS) / MODEL_FADE_SECONDS : 0;
+                if (share > 0) {
+                    rpm += share * heldRpmOffset;
+                    shot.heading = aimShooterHeading + share * heldYawOffset + PEDRO_HEADING_OFFSET
+                            + Math.toRadians(AIM_TRIM_DEG);
+                    shot.modelHeld = true;
+                } else {
+                    haveHeldModel = false;
+                }
             }
             // Kept so the next call can reuse the model's correction instead of running it again
             lastModelValid = model.valid;
@@ -242,6 +268,59 @@ public class ShotCalculator {
         shot.aimY = aimY;
         shot.valid = true;
         return shot;
+    }
+
+    // release() fills these places of its array
+    private static final int RELEASE_X = 0, RELEASE_Y = 1, RELEASE_HEADING = 2, SHOOTER_X = 3, SHOOTER_Y = 4,
+            BALL_VX = 5, BALL_VY = 6, RELEASE_SIZE = 7;
+
+    // Robot center and heading, shooter position and the ball's added field speed when the ball leaves, RELEASE_DELAY
+    // from now
+    private static void release(double x, double y, double heading, double vx, double vy, double ax, double ay,
+                                double omega, double[] out) {
+        double delay = RELEASE_DELAY;
+        double accelX = ax * ACCELERATION_COMPENSATION;
+        double accelY = ay * ACCELERATION_COMPENSATION;
+        // Where the robot is and how fast it goes when the ball leaves
+        double releaseX = x + vx * delay + 0.5 * accelX * delay * delay;
+        double releaseY = y + vy * delay + 0.5 * accelY * delay * delay;
+        double centerVx = (vx + accelX * delay) * VELOCITY_COMPENSATION;
+        double centerVy = (vy + accelY * delay) * VELOCITY_COMPENSATION;
+        double releaseHeading = heading + omega * delay;
+        // Shooter position when the ball leaves
+        double shooterHeading = releaseHeading - PEDRO_HEADING_OFFSET;
+        double cos = Math.cos(shooterHeading);
+        double sin = Math.sin(shooterHeading);
+        double offsetX = SHOOTER_FORWARD * cos - SHOOTER_LEFT * sin;
+        double offsetY = SHOOTER_FORWARD * sin + SHOOTER_LEFT * cos;
+        // The ball gets the shooter's speed, not the center's: turning swings the shooter around the center
+        double spin = omega * ROTATION_COMPENSATION;
+        out[RELEASE_X] = releaseX;
+        out[RELEASE_Y] = releaseY;
+        out[RELEASE_HEADING] = releaseHeading;
+        out[SHOOTER_X] = releaseX + offsetX;
+        out[SHOOTER_Y] = releaseY + offsetY;
+        out[BALL_VX] = centerVx - spin * offsetY;
+        out[BALL_VY] = centerVy + spin * offsetX;
+    }
+
+    // Simulates a ball fed now at this flywheel RPM with the robot's real heading (still turning at omega until it
+    // leaves): ShotClearanceModel's gap to the closest edge of the opening, inches, negative = misses. Same inputs as
+    // solve(). NaN when the model can't run here (turned off, or the RPM table is being built on another thread)
+    public static double checkClearance(double x, double y, double heading, double vx, double vy, double ax,
+                                        double ay, double omega, boolean red, double flywheelRPM) {
+        Thread me = Thread.currentThread();
+        Thread building = builder;
+        Thread background = buildThread;
+        if (!USE_CLEARANCE_MODEL || (building != null && building != me) || (background != null && background != me)) {
+            return Double.NaN;
+        }
+        double[] r = new double[RELEASE_SIZE];
+        release(x, y, heading, vx, vy, ax, ay, omega, r);
+        // Undo what solve() adds to the model's answer: RPM_OFFSET on the RPM, AIM_TRIM_DEG on the heading
+        double yaw = r[RELEASE_HEADING] - PEDRO_HEADING_OFFSET - Math.toRadians(AIM_TRIM_DEG);
+        return ShotClearanceModel.check(r[SHOOTER_X], r[SHOOTER_Y], r[BALL_VX], r[BALL_VY],
+                flywheelRPM - RPM_OFFSET, yaw, red);
     }
 
     // ---------------- Model RPM table (built at init) ----------------
@@ -347,7 +426,8 @@ public class ShotCalculator {
                 }
                 String name = f.getName();
                 if (name.equals("MODEL_TABLE_RPM_SEARCH") || name.equals("MODEL_TABLE_SEARCH_PER_SPEED")
-                        || name.equals("USE_CLEARANCE_MODEL") || name.equals("MODEL_REUSE_SECONDS")) {
+                        || name.equals("USE_CLEARANCE_MODEL") || name.equals("MODEL_REUSE_SECONDS")
+                        || name.equals("MODEL_HOLD_SECONDS") || name.equals("MODEL_FADE_SECONDS")) {
                     continue;
                 }
                 try {

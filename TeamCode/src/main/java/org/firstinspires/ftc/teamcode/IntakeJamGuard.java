@@ -5,14 +5,20 @@ import com.qualcomm.robotcore.hardware.DcMotorEx;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
 
 // Unjams the intake: when its motor current stays high (a stuck ball stalls it), it runs backwards for a moment and
-// then goes back to the wanted power. Used by teleop (Robot) and auto (AutoMechanisms)
+// then goes back to the wanted power. Used by teleop (Robot) and auto (AutoMechanisms). Only watches the intake
+// pulling balls in, running it backwards by hand is left alone
 public class IntakeJamGuard {
     // ---------------- Tuning ----------------
     public static boolean ENABLED = true;
-    // Current that counts as stalled, amps, and how long it has to stay above it, seconds. From BallCountDataTest
-    // 2026-11-27: stuck balls held 4.5-5 A, above 4.0 A for 0.6-4 s at a time. Normal 1-4 ball feeds peaked at
-    // 4.25 A and were never above 4.0 A for more than 0.1 s. The old 6 A was never reached, so it never reversed
+    // Current that counts as stalled, amps, at JAM_MEASURED_POWER, and how long it has to stay above it, seconds.
+    // From BallCountDataTest 2026-11-27 at 0.6 power: stuck balls held 4.5-5 A, above 4.0 A for 0.6-4 s at a time.
+    // Normal 1-4 ball feeds peaked at 4.25 A and were never above 4.0 A for more than 0.1 s.
+    // A stuck motor's current goes up with its power, so the limit is scaled by power / JAM_MEASURED_POWER
+    // (1.0 power = 6.7 A, 0.5 = 3.3 A). Not checked on the robot at 1.0 yet
     public static double JAM_CURRENT_AMPS = 4.0;
+    public static double JAM_MEASURED_POWER = 0.6;
+    // The scaled limit never goes below this, so normal feeds at low power don't count as stuck
+    public static double MIN_JAM_CURRENT_AMPS = 3.0;
     public static double JAM_TIME = 0.4;
     // How long and how hard it runs backwards
     public static double REVERSE_TIME = 0.25;
@@ -30,27 +36,30 @@ public class IntakeJamGuard {
     // ----------------------------------------
 
     private final DcMotorEx motor;
+    // Sign of the power that pulls balls in (teleop reverses the motor, auto doesn't)
+    private final double inSign;
     private double lastCurrent = 0;
     private int jams = 0;
     private int reversalsInARow = 0;
     private boolean gaveUp = false;
-    private double lastPowerSign = 0;
+    private double lastPower = 0;
     private double highSince = -1;
     private double reverseUntil = -1;
     private double lastReverseEnd = Double.NEGATIVE_INFINITY;
     private double ignoreUntil = 0;
     private double nextCheck = 0;
 
-    public IntakeJamGuard(DcMotorEx motor) {
+    public IntakeJamGuard(DcMotorEx motor, double inSign) {
         this.motor = motor;
+        this.inSign = Math.signum(inSign);
     }
 
     // Call every loop with the wanted intake power, returns the power to send to the motor
     public double update(double power) {
         double now = System.nanoTime() / 1e9;
-        if (!ENABLED || Math.abs(power) < MIN_POWER) {
-            // Intake off: forget everything, the next start gets a fresh set of reversals
-            lastPowerSign = 0;
+        if (!ENABLED || power * inSign < MIN_POWER) {
+            // Intake off or running backwards: forget everything, the next start gets a fresh set of reversals
+            lastPower = 0;
             highSince = -1;
             reverseUntil = -1;
             reversalsInARow = 0;
@@ -58,12 +67,17 @@ public class IntakeJamGuard {
             return power;
         }
         double sign = Math.signum(power);
-        if (sign != lastPowerSign) {
-            // Just turned on or changed direction
-            lastPowerSign = sign;
+        if (power != lastPower) {
+            // Just turned on or changed speed, the current jumps for a moment
+            boolean wasOff = lastPower == 0;
+            lastPower = power;
             highSince = -1;
-            reverseUntil = -1;
-            ignoreUntil = now + START_IGNORE_TIME;
+            if (wasOff) {
+                reverseUntil = -1;
+            }
+            if (reverseUntil < 0) {
+                ignoreUntil = now + START_IGNORE_TIME;
+            }
         }
         if (reverseUntil >= 0) {
             if (now < reverseUntil) {
@@ -80,7 +94,7 @@ public class IntakeJamGuard {
             nextCheck = now + CHECK_EVERY;
             lastCurrent = motor.getCurrent(CurrentUnit.AMPS);
         }
-        if (now < ignoreUntil || lastCurrent < JAM_CURRENT_AMPS) {
+        if (now < ignoreUntil || lastCurrent < getJamCurrent(power)) {
             highSince = -1;
             return power;
         }
@@ -100,6 +114,11 @@ public class IntakeJamGuard {
         }
         reverseUntil = now + REVERSE_TIME;
         return -sign * REVERSE_POWER;
+    }
+
+    // Current that counts as stuck at this power, amps
+    public static double getJamCurrent(double power) {
+        return Math.max(MIN_JAM_CURRENT_AMPS, JAM_CURRENT_AMPS * Math.abs(power) / JAM_MEASURED_POWER);
     }
 
     // Last current read, amps (only read while the intake runs)

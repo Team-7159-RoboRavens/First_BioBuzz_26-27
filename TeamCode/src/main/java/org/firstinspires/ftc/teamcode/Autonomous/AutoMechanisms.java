@@ -28,7 +28,10 @@ public class AutoMechanisms {
     public static final double FLYWHEEL_D = 0.1;
     public static final double FLYWHEEL_F = 14.5;
 
-    public static final double INTAKE_POWER = -0.6;
+    // Full power (the motor isn't reversed in auto, so negative pulls balls in)
+    public static final double INTAKE_POWER = -1.0;
+    // Lower intake power while the transfer spins (shooting), same as teleop
+    public static final double INTAKE_WITH_TRANSFER_POWER = -0.5;
 
     // FIX: Changed from 1.0 to -1.0 to spin the continuous servo in the opposite direction
     public static final double SHOOT_FEED_POWER = -1.0;
@@ -74,7 +77,7 @@ public class AutoMechanisms {
         useCustom = Robot.USE_CUSTOM_FLYWHEEL;
         customFlywheel = new CustomFlywheel(flywheel, FLYWHEEL_TICKS_PER_REV);
         customFlywheel.setBatteryVoltage(voltageSensor.getVoltage());
-        intakeJamGuard = new IntakeJamGuard(intakeMotor);
+        intakeJamGuard = new IntakeJamGuard(intakeMotor, -1);
         intakeMotor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         flowerServo = hardwareMap.get(Servo.class, "flowerServo");
         reset();
@@ -150,7 +153,7 @@ public class AutoMechanisms {
     }
     public void shoot() {
         extendFeeder();
-        setIntake(INTAKE_POWER);
+        setIntake(INTAKE_WITH_TRANSFER_POWER);
     }
 
     public void intake() {

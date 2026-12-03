@@ -29,7 +29,7 @@ import java.util.Locale;
 @TeleOp(name = "BallCountDataTest", group = "Tuning")
 public class BallCountDataTest extends LinearOpMode {
     // ---------------- Tuning ----------------
-    // Same powers as g1 right bumper shooting in WorkingBotButtonMap
+    // Same powers as auto shoot feeding in WorkingBotButtonMap
     public static double INTAKE_POWER = WorkingBotButtonMap.SHOOT_INTAKE_POWER;
     public static double TRANSFER_POWER = WorkingBotButtonMap.SHOOT_TRANSFER_POWER;
     // Pretend strafe speed along the line, in/s, and how fast it turns around, in/s^2

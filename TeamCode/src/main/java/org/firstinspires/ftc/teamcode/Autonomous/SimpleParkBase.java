@@ -62,7 +62,7 @@ public abstract class SimpleParkBase extends OpMode {
         }
         follower = Constants.createFollower(hardwareMap);
         follower.setPose(getStartPose());
-        TeleOpData.autoEndPose = getStartPose();
+        TeleOpData.setAutoEndPose(getStartPose());
     }
 
     @Override
@@ -78,7 +78,7 @@ public abstract class SimpleParkBase extends OpMode {
         }
         follower.update();
         Pose pose = follower.pose();
-        TeleOpData.autoEndPose = pose;
+        TeleOpData.setAutoEndPose(pose);
         telemetry.addData("busy", follower.isBusy());
         telemetry.addData("x", pose.x());
         telemetry.addData("y", pose.y());
@@ -89,7 +89,7 @@ public abstract class SimpleParkBase extends OpMode {
     @Override
     public void stop() {
         // Teleop starts its field position from here
-        TeleOpData.autoEndPose = follower.pose();
+        TeleOpData.setAutoEndPose(follower.pose());
         follower.stop();
     }
 }

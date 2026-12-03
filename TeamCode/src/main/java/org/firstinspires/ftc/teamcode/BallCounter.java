@@ -4,8 +4,8 @@ import com.qualcomm.robotcore.hardware.Gamepad;
 
 // Keeps how many balls are in the robot. Only g2 adds balls (by hand), shots take them away automatically
 // (ShotCounter counted 60 of 60 in the two tests where the balls fed were known). g1 buzzes when the count drops to 0, time to go intake.
-// The count stays at MAX_BALLS until g2 raises it past MAX_BALLS by hand, after that it has no top
-// until g2 presses dpad left at 0
+// The count stays at MAX_BALLS until g2 raises it past MAX_BALLS by hand (y), after that it has no top until g2
+// empties it (a). The button map reads g2 and passes the presses in
 public class BallCounter {
     // ---------------- Tuning ----------------
     public static int MAX_BALLS = 4;
@@ -13,39 +13,29 @@ public class BallCounter {
     // ----------------------------------------
 
     private final Gamepad g1;
-    private final Gamepad g2;
     private int count = 0;
-    // g2 went past MAX_BALLS by hand, no top until g2 presses dpad left at 0
+    // g2 went past MAX_BALLS by hand, no top until g2 empties it
     private boolean capRemoved = false;
 
-    public BallCounter(Gamepad g1, Gamepad g2) {
+    public BallCounter(Gamepad g1) {
         this.g1 = g1;
-        this.g2 = g2;
     }
 
-    // Call every loop. manualControls false leaves g2's buttons alone
-    public void update(int ballsShot, boolean manualControls) {
-        if (manualControls) {
-            // g2 dpad right +1, dpad left -1, B = full, A = empty
-            if (g2.dpadRightWasPressed()) {
-                if (count >= MAX_BALLS) {
-                    capRemoved = true;
-                }
-                setCount(count + 1);
+    // Call every loop. plusOne / full / empty = g2 y / b / a pressed this loop (the button map decides)
+    public void update(int ballsShot, boolean plusOne, boolean full, boolean empty) {
+        if (plusOne) {
+            if (count >= MAX_BALLS) {
+                capRemoved = true;
             }
-            if (g2.dpadLeftWasPressed()) {
-                if (count <= 0) {
-                    // Count stays at 0, the MAX_BALLS limit comes back
-                    capRemoved = false;
-                }
-                setCount(count - 1);
-            }
-            if (g2.bWasPressed()) {
-                setCount(MAX_BALLS);
-            }
-            if (g2.aWasPressed()) {
-                setCount(0);
-            }
+            setCount(count + 1);
+        }
+        if (full) {
+            setCount(MAX_BALLS);
+        }
+        if (empty) {
+            // The MAX_BALLS limit comes back
+            capRemoved = false;
+            setCount(0);
         }
         if (ballsShot > 0) {
             setCount(count - ballsShot);

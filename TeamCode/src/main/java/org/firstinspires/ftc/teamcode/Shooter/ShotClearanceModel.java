@@ -112,16 +112,8 @@ public class ShotClearanceModel {
         double sx = red ? -1 : 1;
         boolean plusSide = y >= 72;
         double sy = plusSide ? 1 : -1;
-        px = (x - 72) * sx;
-        py = (y - 72) * sy;
-        pz = SHOOTER_HEIGHT;
-        rvx = vx * sx;
-        rvy = vy * sy;
+        setFrame(x, y, vx, vy, red);
         double guessYaw = Math.atan2(Math.sin(yawGuess) * sy, Math.cos(yawGuess) * sx);
-        tiltSin = Math.sin(Math.toRadians(CELL_TILT_DEG));
-        tiltCos = Math.cos(Math.toRadians(CELL_TILT_DEG));
-        launchSin = Math.sin(Math.toRadians(LAUNCH_ANGLE_DEG));
-        launchCos = Math.cos(Math.toRadians(LAUNCH_ANGLE_DEG));
         shots = 0;
 
         // Heading is searched in YAW_UNIT_DEG steps from the plain aim
@@ -159,6 +151,30 @@ public class ShotClearanceModel {
         lastRed = red;
         lastSide = plusSide;
         return result;
+    }
+
+    // One shot at exactly this RPM and field heading (radians, Pedro frame), no search: the gap to the closest edge,
+    // inches (negative = misses by about that much). Same (x, y, vx, vy) as solve(). Doesn't change solve()'s last answer
+    public static double check(double x, double y, double vx, double vy, double rpm, double yaw, boolean red) {
+        double sx = red ? -1 : 1;
+        double sy = y >= 72 ? 1 : -1;
+        setFrame(x, y, vx, vy, red);
+        return clearance(rpm, Math.atan2(Math.sin(yaw) * sy, Math.cos(yaw) * sx));
+    }
+
+    // Simulation inputs in the mirrored frame (our HIVE at +x, robot on +y)
+    private static void setFrame(double x, double y, double vx, double vy, boolean red) {
+        double sx = red ? -1 : 1;
+        double sy = y >= 72 ? 1 : -1;
+        px = (x - 72) * sx;
+        py = (y - 72) * sy;
+        pz = SHOOTER_HEIGHT;
+        rvx = vx * sx;
+        rvy = vy * sy;
+        tiltSin = Math.sin(Math.toRadians(CELL_TILT_DEG));
+        tiltCos = Math.cos(Math.toRadians(CELL_TILT_DEG));
+        launchSin = Math.sin(Math.toRadians(LAUNCH_ANGLE_DEG));
+        launchCos = Math.cos(Math.toRadians(LAUNCH_ANGLE_DEG));
     }
 
     // Nelder-Mead on RPM and heading together, from a triangle this many RPM (and heading steps) across.

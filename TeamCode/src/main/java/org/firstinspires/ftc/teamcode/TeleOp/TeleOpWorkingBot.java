@@ -34,13 +34,16 @@ public abstract class TeleOpWorkingBot extends OpMode{
     MotorPowers mp;
     double[] vals;
 
-    // Log: a row every LOG_EVERY loops (about 10 per second), saved to teleop_log.csv when the op mode stops
+    // Log: a row every LOG_EVERY loops (about 10 per second), saved to <OpMode>_<MMdd_HHmmss>_log.csv at stop
     private static final int LOG_EVERY = 5;
     private static final int MAX_LOG_ROWS = 6000;
     private final StringBuilder log = new StringBuilder();
     // Writes rows straight into log, no new Formatter or String per row
     private final Formatter logFormatter = new Formatter(log, Locale.US);
     private final ElapsedTime matchTime = new ElapsedTime();
+    private boolean clockStarted = false;
+    // Start of this run's file names, set on the first loop
+    private String fileBase = null;
     private int logRows = 0;
     private double lastVoltage = 0;
     private double maxLoopMs = 0;
@@ -65,14 +68,33 @@ public abstract class TeleOpWorkingBot extends OpMode{
         robot = new Robot(hardwareMap, 10);
         bm = createButtonMap();
         bm.debugTelemetry = !isMatch();
+        // Shot tags on g2's dpad + x / y / b / a, not in matches. The strafe tests do their own
+        bm.tagShots = !isMatch() && !(this instanceof StrafeShootTest);
+        // The strafe tests always start in the corner
+        bm.startPoseChoice = !(this instanceof StrafeShootTest);
         controlHubVoltageSensor = hardwareMap.get(VoltageSensor.class, "Control Hub");
         // Heading hold, see InputHandling
         robot.inputHandlingEnabled = true;
     }
 
+    // Start pose choice (g1 x / y), Limelight check and init warnings, until play
+    @Override
+    public void init_loop() {
+        bm.initLoop();
+    }
+
     @Override
     public void loop() {
         long loopStartNanos = System.nanoTime();
+        // One clock for teleop_log.csv and teleop_tags.csv, from the first loop
+        if (!clockStarted) {
+            matchTime.reset();
+            clockStarted = true;
+            // Own file names per run (op mode name + start time), so several runs in a row can be pulled at once
+            fileBase = getClass().getSimpleName() + "_"
+                    + new java.text.SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new java.util.Date());
+        }
+        bm.setLogClock(matchTime.seconds());
         if (lastLoopEndNanos != 0) {
             // Time the SDK spent between our loops (telemetry, gamepads, its own hub traffic)
             timeMax(T_SDK, loopStartNanos - lastLoopEndNanos);
@@ -190,8 +212,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
             log.append("time_s,voltage,loop_ms_max,lf,rf,lb,rb,shoot_target_rpm,shoot_rpm,intake,intake_amps,heading_locked,balls,"
                     + "x,y,heading_deg,aim_err_deg,shot_distance,from_model,ll_result,pos_sigma,"
                     + "pinpoint_ms,position_ms,aim_ms,buttonmap_ms,output_ms,aiming,feed,"
-                    + "limelight_ms,slip_ms,filter_ms,tune_ms,drive_ms,flywheel_ms,intake_ms,servo_ms,rest_ms,inside_ms,sdk_ms\n");
-            matchTime.reset();
+                    + "limelight_ms,slip_ms,filter_ms,tune_ms,drive_ms,flywheel_ms,intake_ms,servo_ms,rest_ms,inside_ms,sdk_ms,"
+                    + "shots_counted,sim_gap,needed_gap,best_gap,release_rpm,model_held,no_shot_blocked\n");
         }
         logFormatter.format("%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.2f,%.1f,%d,%d",
                 matchTime.seconds(), lastVoltage, maxLoopSinceLog(), mp.lf, mp.rf, mp.lb, mp.rb,
@@ -218,6 +240,19 @@ public abstract class TeleOpWorkingBot extends OpMode{
             logFormatter.format(",%.1f", partMaxMs[i]);
             partMaxMs[i] = 0;
         }
+        // All shots the counter found, also the ones while the ball count was already 0
+        logFormatter.format(",%d", bm.getShotsCounted());
+        // Auto shoot: simulated gap for a ball fed now, the gap it needs and the model's best, inches (blank = not simulated)
+        if (Double.isFinite(bm.getSimGap())) {
+            logFormatter.format(",%.2f,%.2f,%.2f,%.1f", bm.getSimGap(), bm.getNeededGap(),
+                    shot != null ? shot.clearance : Double.NaN, bm.getReleaseRPM());
+        } else {
+            log.append(",,,,");
+        }
+        // 1 = the model found no shot and the last good heading was held (ShotCalculator.MODEL_HOLD_SECONDS)
+        log.append(shot != null && shot.modelHeld ? ",1" : ",0");
+        // 1 = auto shoot held back because the model found no shot from here
+        log.append(bm.isNoShotBlocked() ? ",1" : ",0");
         log.append('\n');
         maxButtonMapMs = 0;
         maxOutputMs = 0;
@@ -233,9 +268,18 @@ public abstract class TeleOpWorkingBot extends OpMode{
 
     @Override
     public void stop() {
+        if (fileBase == null) {
+            // Stopped before play
+            return;
+        }
+        // e.g. TeleOpWorkingBotBlue_1201_153012_log.csv
         if (logRows > 0) {
-            File logFile = AppUtil.getInstance().getSettingsFile("teleop_log.csv");
+            File logFile = AppUtil.getInstance().getSettingsFile(fileBase + "_log.csv");
             ReadWriteFile.writeFile(logFile, log.toString());
+        }
+        if (bm != null && bm.tagShots) {
+            // g2 presses, shot tags and every detected shot, same clock as the _log file
+            ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile(fileBase + "_tags.csv"), bm.getTagEvents());
         }
     }
 }

@@ -427,7 +427,7 @@ public abstract class ThreeCycleAutoBase2 extends OpMode {
     @Override
     public void stop() {
         // Teleop starts its field position from here
-        TeleOpData.autoEndPose = follower.pose();
+        TeleOpData.setAutoEndPose(follower.pose());
         mechanisms.reset();
         follower.stop();
     }

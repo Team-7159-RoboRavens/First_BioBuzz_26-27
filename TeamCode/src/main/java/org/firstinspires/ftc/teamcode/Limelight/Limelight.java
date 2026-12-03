@@ -85,6 +85,16 @@ public class Limelight {
         return true;
     }
 
+    // True if the SDK got an answer from the Limelight recently (it can be connected and still see no tags)
+    public boolean isConnected() {
+        return limelight.isConnected();
+    }
+
+    // The SDK's description of the connection, with the address from the robot config
+    public String getConnectionInfo() {
+        return limelight.getConnectionInfo();
+    }
+
     // Seconds from when the frame was taken until now
     public double getLatencySeconds() {
         if (latestResult == null) {

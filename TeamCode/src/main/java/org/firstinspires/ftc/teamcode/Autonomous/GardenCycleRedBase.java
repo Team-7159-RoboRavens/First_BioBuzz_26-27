@@ -15,6 +15,8 @@ public abstract class GardenCycleRedBase extends ThreeCycleRedBase {
         return PathState.RETURN_TO_SHOOT1;
     }
 
+    // No wait after a volley for the tip, the CELL is read again before the next volley there
+    @Override protected boolean waitForTipAfter(PathState shot) { return false; }
     @Override protected PathState afterExtraPickup() { return PathState.RETURN_TO_SHOOT1; }
     @Override protected double getParkDeadline() { return GARDEN_PARK_DEADLINE; }
 }

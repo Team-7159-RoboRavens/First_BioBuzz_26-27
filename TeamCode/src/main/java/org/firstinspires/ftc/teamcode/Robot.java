@@ -151,7 +151,7 @@ public class Robot {
             transferServo.setDirection(CRServo.Direction.REVERSE);
             intakeMotor1.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
             intakeMotor1.setDirection(DcMotor.Direction.REVERSE);
-            intakeJamGuard = new IntakeJamGuard(intakeMotor1);
+            intakeJamGuard = new IntakeJamGuard(intakeMotor1, 1);
             leftFront.setDirection(DcMotor.Direction.REVERSE);
             rightFront.setDirection(DcMotor.Direction.FORWARD);
             leftBack.setDirection(DcMotor.Direction.FORWARD);

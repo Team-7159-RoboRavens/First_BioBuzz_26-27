@@ -83,6 +83,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final int BALLS_PER_VOLLEY = 4;
     // When the feed time runs out first, strafe side to side to shake loose a stuck ball
     protected static final boolean JIGGLE_ENABLED = true;
+    // After a volley where the tip matters (waitForTipAfter), wait this long at most for our CELL to start tipping
+    protected static final double TIP_WAIT_TIME = 0.6;
     // Longest jiggle, it also stops as soon as another ball is counted
     protected static final double JIGGLE_TIME = 1.0;
     // First move is this far to the robot's right, then it goes twice this to the other side each move
@@ -165,12 +167,16 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private double atSpeedSince = -1;
     // Made once the mechanisms exist, it reads the flywheel current
     private ShotCounter shotCounter;
+    // Shots already written to the ShotDetected log this volley
+    private int lastLoggedShots = 0;
     // Jiggle state for the current volley, jiggleStartTime < 0 until it starts
     private double jiggleStartTime = -1;
     private double jiggleMoveTime;
     private int jiggleShots;
     private int jiggleMove;
     private Pose jiggleCenter;
+    // When the wait for the HIVE to tip started, -1 while not waiting
+    private double tipWaitStart = -1;
     // Limelight relocalize state for the current volley, reset on every state change
     private enum RelocalizeStage { LOOKING, REAIMING, DONE }
     private RelocalizeStage relocalizeStage = RelocalizeStage.LOOKING;
@@ -267,6 +273,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Volleys that wait for the CELL they shoot at to be up
     protected boolean waitForUpBefore(PathState shot) {
         return shot == PathState.SHOOT_RETURN;
+    }
+
+    // Volleys followed by a wait for our CELL to start tipping, only where a later step reads that CELL's state.
+    // Three cycle: the return after the garden pickup is decided by it
+    protected boolean waitForTipAfter(PathState shot) {
+        return shot == PathState.SHOOT_PRELOAD1 && returnIfNotTipped();
     }
 
     // Volleys that check the Limelight first. Return false for a shoot pose where the tags are never in view
@@ -609,6 +621,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Returns true when the volley is done, the flywheel keeps spinning for the next volley
     protected boolean runShoot(double feedTime) {
         double t = pathTimer.seconds();
+        if (tipWaitStart >= 0) {
+            return waitForTip(t);
+        }
         if (feedStartTime < 0) {
             // Runs alongside the spin up, the RPM it changes is used right away
             boolean placed = relocalizeForShot(t);
@@ -629,6 +644,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             }
             feedStartTime = t;
             shotCounter.reset();
+            lastLoggedShots = 0;
             jiggleStartTime = -1;
             Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs%s",
                     pathState, mechanisms.getFlywheelRPM(), opModeTimer.seconds(),
@@ -639,6 +655,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         double target = volleyRPM(pathState);
         shotCounter.update(rpm, target, t, !mechanisms.isFlywheelRamping());
         int shots = shotCounter.getShots();
+        if (shots > lastLoggedShots) {
+            // One line per detected ball, easy to find in the match log
+            Log.i("ShotDetected", String.format(Locale.US, "%s ball %d at %.2fs, rpm %.0f target %.0f",
+                    pathState, shots, opModeTimer.seconds(), rpm, target));
+        }
+        lastLoggedShots = shots;
         // Logged every loop while feeding, so built without String.format
         StringBuilder line = shotLogLine;
         line.setLength(0);
@@ -701,6 +723,24 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 pathState, pathTimer.seconds() - feedStartTime, why));
         primeFlywheel();
         mechanisms.intakeKeepFlywheel();
+        if (hive == null || !waitForTipAfter(pathState)) {
+            return true;
+        }
+        tipWaitStart = pathTimer.seconds();
+        return false;
+    }
+
+    // Stands still until our CELL here reads moving or down, or TIP_WAIT_TIME runs out
+    private boolean waitForTip(double t) {
+        // Read every loop so the tip is seen as soon as possible
+        hive.check();
+        int state = hive.getState(follower.pose().y());
+        boolean tipping = state == HiveTracker.MOVING || state == HiveTracker.DOWN;
+        if (!tipping && t - tipWaitStart < TIP_WAIT_TIME) {
+            return false;
+        }
+        Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s tip wait done after %.2fs, CELL is %s",
+                pathState, t - tipWaitStart, HiveTracker.name(state)));
         return true;
     }
 
@@ -910,6 +950,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         pathState = newState;
         pathStarted = false;
         feedStartTime = -1;
+        tipWaitStart = -1;
         relocalizeStage = RelocalizeStage.LOOKING;
         relocalizeStartTime = -1;
         rpmCorrection = 0;
@@ -992,7 +1033,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         mechanisms.update();
         // Kept up to date every loop so teleop gets the pose even if stop() is skipped
         Pose pose = follower.pose();
-        TeleOpData.autoEndPose = pose;
+        TeleOpData.setAutoEndPose(pose);
 
         telemetry.addData("Path State", pathState.toString());
         telemetry.addData("Follower busy", follower.isBusy());
@@ -1028,7 +1069,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     @Override
     public void stop() {
         // Teleop starts its field position from here
-        TeleOpData.autoEndPose = follower.pose();
+        TeleOpData.setAutoEndPose(follower.pose());
         mechanisms.reset();
         follower.stop();
         if (hive != null) {

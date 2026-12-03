@@ -27,13 +27,15 @@ import java.util.Locale;
 // the line straight in front of the HIVE, still aiming, for HOLD_SECONDS so the Limelight's noise sitting still shows.
 // Every loop logs the Limelight pose and tag distance when it solved a frame, plus an odometry-only path (the same
 // filter fed only the Pinpoint) so the filtered, odometry and Limelight paths can be plotted together.
-// g2 tags where each ball went, right after it lands: dpad up = long, down = short, left / right = missed to that side
-// (as the driver sees it). Presses within TAG_COMBINE_SECONDS make one tag (up then right = long right). A tag goes to
-// the oldest ball without one. B undoes the last tag. Balls left without a tag are saved as "in".
+// g2 tags where each ball went, right after it lands: first the direction on the dpad (up = long, down = short,
+// left / right as the driver sees it, any mix in any order), then how far, which ends the tag: x = a little off but
+// still in, y = hit the rim or up to 4 in past it, b = 4-8 in past, a = more than 8. Left stick all the way left = in.
+// Every g2 dpad / x / y / a / b press and release is saved with its time and the shot count in strafe_shoot_tags.csv,
+// so tags are matched to the counted balls by hand afterwards.
 // The versions (see subclasses) only feed away from or near the strafe ends, pick the speed and line at init, or drive
 // toward and away from the HIVE instead of along the line.
-// Moving the g1 sticks takes over like in teleop. Saves strafe_shoot_loops.csv (every loop) and strafe_shoot_shots.csv
-// (one row per ball, the last loop before its RPM dip, with its tag) in the FIRST/settings folder. Logcat tag StrafeShoot
+// Moving the g1 sticks takes over like in teleop. Saves <test>_<alliance>_<MMdd_HHmmss>_loops.csv (every loop), _shots.csv
+// (one row per ball, the last loop before its RPM dip) and _tags.csv in FIRST/settings. Logcat StrafeShoot
 public abstract class StrafeShootTest extends TeleOpWorkingBot {
     // ---------------- Tuning ----------------
     // Seconds strafing on the line before the first shot, so the aim and RPM settle
@@ -52,8 +54,6 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     public static double HOLD_ARRIVE_SPEED = 1;
     // Feed zone versions: "near the ends" is within this many inches of the turnaround, where it slows and speeds up
     public static double END_ZONE = 12;
-    // g2 dpad presses this close together are one tag, seconds
-    public static double TAG_COMBINE_SECONDS = 0.4;
     // Speed version: the choices for STRAFE_POWER and STRAFE_LINE_DISTANCE (g2 dpad at init)
     public static double[] SPEED_CHOICES = {0.4, 0.6, 0.8, 1.0};
     public static double[] LINE_CHOICES = {40, 48, 54};
@@ -80,6 +80,8 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     private double lastShotTime = -1;
     private int shotsAtShootStart = 0;
     private int lastShots = 0;
+    // Start of this run's file names, set at play
+    private String fileBase = null;
 
     private TestButtonMap testBm;
     // Same filter with no Limelight, to compare against
@@ -112,25 +114,26 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     private int loopRows = 0;
     private static final int MAX_LOOP_ROWS = 8000;
 
-    // One per counted ball, written at the end so tags that come later can be added
+    // One per counted ball, written at the end
     private static class Ball {
         double[] row;
         double dipMin;
         int loopsBefore;
-        // TAG_ bits, -1 = no tag yet
-        int tag = -1;
-        double tagTime = Double.NaN;
     }
     private final List<Ball> ballList = new ArrayList<>();
     private static final int TAG_LONG = 1, TAG_SHORT = 2, TAG_LEFT = 4, TAG_RIGHT = 8;
-    // Tags pressed before their ball was counted, given to the next balls
-    private final List<double[]> waitingTags = new ArrayList<>();
-    // Tag being pressed: bits so far and when the first press came, -1 = none
-    private int pendingTag = 0;
-    private double pendingSince = -1;
-    // The ball the last tag went to, for B (undo)
-    private final List<Ball> taggedOrder = new ArrayList<>();
-    private boolean lastUp, lastDown, lastLeft, lastRight, lastB;
+    // g2 buttons watched for tags, in the order of the bits below
+    private static final String[] TAG_BUTTONS = {"dpad_up", "dpad_down", "dpad_left", "dpad_right", "x", "y", "b", "a"};
+    // What x / y / b / a mean as the end of a tag
+    private static final String[] SIZE_NAMES = {"a little (in)", "rim to 4 in", "4-8 in", "8+ in"};
+    private boolean[] lastButtons = new boolean[TAG_BUTTONS.length];
+    // Every press / release and every finished tag: time_s, kind, what, shots counted then, stage
+    private final StringBuilder tagLog = new StringBuilder("time_s,kind,what,shots_counted,stage\n");
+    // Direction bits pressed since the last finished tag
+    private int pendingDirection = 0;
+    private int tagCount = 0;
+    private String lastTagText = "";
+    private boolean inStickDown = false;
 
     // Per ball errors for the summary
     private int balls = 0;
@@ -153,9 +156,11 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
 
         @Override protected boolean isStrafeHeld() { return strafe; }
         @Override protected boolean isShootHeld() { return shoot; }
+        @Override protected boolean isAutoShootAllowed() { return false; }
         @Override protected double getStrafeHoldX() { return holdX; }
         @Override protected boolean isRadialStrafe() { return radial; }
         @Override protected boolean ballCountButtonsEnabled() { return false; }
+        @Override protected boolean isFlowerHeld() { return false; }
         @Override protected String getRPMModeName() { return "auto (test)"; }
 
         @Override
@@ -168,7 +173,7 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     @Override
     protected WorkingBotButtonMap createButtonMap() {
         // Always from the corner, even after an auto
-        TeleOpData.autoEndPose = isRed() ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START;
+        TeleOpData.setAutoEndPose(isRed() ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START);
         odometryOnly = new KalmanPositionFilter(TeleOpData.autoEndPose);
         testBm = new TestButtonMap(this, robot, isRed());
         testBm.radial = radial();
@@ -192,8 +197,8 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
             telemetry.addData("Speed (g2 dpad up/down)", "STRAFE_POWER %.2f", SPEED_CHOICES[speedChoice]);
             telemetry.addData("Line (g2 dpad left/right)", "%.0f in from the center", LINE_CHOICES[lineChoice]);
         }
-        telemetry.addData("Test", "%s, feeds %s. g2 tags: dpad up long, down short, left / right missed that side, "
-                + "B undo, no tag = in", testName(), feedZone());
+        telemetry.addData("Test", "%s, feeds %s. g2 tags: dpad = direction (up long, down short, left, right), then "
+                + "x a little (in) / y rim to 4 in / b 4-8 in / a 8+ in. Left stick full left = in", testName(), feedZone());
     }
 
     @Override
@@ -204,6 +209,13 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
             WorkingBotButtonMap.STRAFE_POWER = SPEED_CHOICES[speedChoice];
             WorkingBotButtonMap.STRAFE_LINE_DISTANCE = LINE_CHOICES[lineChoice];
         }
+        // Own file names per test, alliance, speed choice and start time, so runs in a row don't overwrite each other
+        String name = testName().replaceAll("[^A-Za-z0-9]+", "_") + "_" + (isRed() ? "red" : "blue");
+        if (chooseSpeed()) {
+            name += String.format(Locale.US, "_p%.0f_line%.0f", SPEED_CHOICES[speedChoice] * 100,
+                    LINE_CHOICES[lineChoice]);
+        }
+        fileBase = name + "_" + new java.text.SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new java.util.Date());
         runTime.reset();
         stageTime.reset();
         stage = Stage.TO_LINE;
@@ -216,13 +228,13 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
         super.loop();
         record();
         updateTags();
-        telemetry.addData("Test", "%s %s, %.1f s, balls logged %d of %d, tagged %d", testName(), stage,
-                stageTime.seconds(), balls, BALLS, taggedOrder.size());
-        if (pendingSince >= 0) {
-            telemetry.addData("Tag", "%s ...", tagName(pendingTag));
-        } else if (!taggedOrder.isEmpty()) {
-            Ball last = taggedOrder.get(taggedOrder.size() - 1);
-            telemetry.addData("Last tag", "ball %d: %s", ballList.indexOf(last) + 1, tagName(last.tag));
+        telemetry.addData("Test", "%s %s, %.1f s, balls counted %d of %d, tags %d", testName(), stage,
+                stageTime.seconds(), balls, BALLS, tagCount);
+        if (pendingDirection != 0) {
+            telemetry.addData("Tag", "%s ... (x / y / b / a for how far)", directionName(pendingDirection));
+        }
+        if (tagCount > 0) {
+            telemetry.addData("Last tag", "%d: %s", tagCount, lastTagText);
         }
         if (balls > 0) {
             telemetry.addData("RPM error", "avg %.1f, avg size %.1f, max %.1f", sumRpmErr / balls,
@@ -235,77 +247,66 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
         }
     }
 
-    // g2 dpad presses become tags: bits pressed within TAG_COMBINE_SECONDS of the first one are one tag, so the order
-    // two buttons register in doesn't matter. Then it goes to the oldest ball without a tag (or waits for the next)
+    // g2 tags: every press and release is logged. Dpad presses add to the direction, x / y / b / a end the tag with
+    // how far off it was, left stick full left = in. Two dpad buttons can register in either order
     private void updateTags() {
         double now = runTime.seconds();
-        boolean up = gamepad2.dpad_up, down = gamepad2.dpad_down, left = gamepad2.dpad_left, right = gamepad2.dpad_right;
-        boolean b = gamepad2.b;
-        int pressed = 0;
-        if (up && !lastUp) pressed |= TAG_LONG;
-        if (down && !lastDown) pressed |= TAG_SHORT;
-        if (left && !lastLeft) pressed |= TAG_LEFT;
-        if (right && !lastRight) pressed |= TAG_RIGHT;
-        boolean undo = b && !lastB;
-        lastUp = up;
-        lastDown = down;
-        lastLeft = left;
-        lastRight = right;
-        lastB = b;
-
-        if (pressed != 0) {
-            if (pendingSince < 0) {
-                pendingSince = now;
+        boolean[] buttons = {gamepad2.dpad_up, gamepad2.dpad_down, gamepad2.dpad_left, gamepad2.dpad_right,
+                gamepad2.x, gamepad2.y, gamepad2.b, gamepad2.a};
+        for (int i = 0; i < buttons.length; i++) {
+            boolean pressed = buttons[i] && !lastButtons[i];
+            if (buttons[i] != lastButtons[i]) {
+                tagLog.append(String.format(Locale.US, "%.3f,%s,%s,%d,%s\n", now, pressed ? "press" : "release",
+                        TAG_BUTTONS[i], testBm.getShotsCounted(), stage));
             }
-            pendingTag |= pressed;
-        }
-        if (pendingSince >= 0 && now - pendingSince >= TAG_COMBINE_SECONDS) {
-            waitingTags.add(new double[]{pendingTag, pendingSince});
-            pendingTag = 0;
-            pendingSince = -1;
-        }
-        if (undo) {
-            if (pendingSince >= 0) {
-                // Still being pressed, drop it
-                pendingTag = 0;
-                pendingSince = -1;
-            } else if (!waitingTags.isEmpty()) {
-                waitingTags.remove(waitingTags.size() - 1);
-            } else if (!taggedOrder.isEmpty()) {
-                Ball last = taggedOrder.remove(taggedOrder.size() - 1);
-                last.tag = -1;
-                last.tagTime = Double.NaN;
+            lastButtons[i] = buttons[i];
+            if (!pressed) {
+                continue;
+            }
+            if (i < 4) {
+                pendingDirection |= 1 << i;
+            } else if (i == 4 && pendingDirection == 0) {
+                // x alone isn't a tag any more (the left stick is "in"), only its press is logged
+                continue;
+            } else {
+                // x / y / b / a: the size, ends the tag
+                String size = SIZE_NAMES[i - 4];
+                // No commas, it goes in a CSV column
+                String text = pendingDirection == 0
+                        ? "no direction - " + size
+                        : directionName(pendingDirection) + " - " + size;
+                addTag(now, text);
+                pendingDirection = 0;
             }
         }
-        // Waiting tags go to the oldest untagged balls, in order
-        while (!waitingTags.isEmpty()) {
-            Ball target = null;
-            for (Ball ball : ballList) {
-                if (ball.tag < 0) {
-                    target = ball;
-                    break;
-                }
-            }
-            if (target == null) {
-                break;
-            }
-            double[] tag = waitingTags.remove(0);
-            target.tag = (int) tag[0];
-            target.tagTime = tag[1];
-            taggedOrder.add(target);
+        // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake)
+        double stickX = gamepad2.left_stick_x;
+        if (!inStickDown && stickX < -WorkingBotButtonMap.IN_STICK) {
+            inStickDown = true;
+            tagLog.append(String.format(Locale.US, "%.3f,press,stick_left,%d,%s\n", now, testBm.getShotsCounted(),
+                    stage));
+            addTag(now, pendingDirection != 0 ? "in (dropped " + directionName(pendingDirection) + ")" : "in");
+            pendingDirection = 0;
+        } else if (inStickDown && stickX > -WorkingBotButtonMap.STICK_REARM) {
+            inStickDown = false;
+            tagLog.append(String.format(Locale.US, "%.3f,release,stick_left,%d,%s\n", now, testBm.getShotsCounted(),
+                    stage));
         }
     }
 
-    // "in" for no bits, otherwise long / short then left / right, joined with spaces
-    private static String tagName(int tag) {
-        if (tag <= 0) {
-            return "in";
-        }
+    private void addTag(double now, String text) {
+        tagCount++;
+        lastTagText = text;
+        tagLog.append(String.format(Locale.US, "%.3f,tag,%s,%d,%s\n", now, text, testBm.getShotsCounted(), stage));
+    }
+
+    // long / short then left / right, joined with spaces
+    private static String directionName(int bits) {
         StringBuilder s = new StringBuilder();
-        if ((tag & TAG_LONG) != 0) s.append("long ");
-        if ((tag & TAG_SHORT) != 0) s.append("short ");
-        if ((tag & TAG_LEFT) != 0) s.append("left ");
-        if ((tag & TAG_RIGHT) != 0) s.append("right ");
+        if ((bits & TAG_LONG) != 0) s.append("long ");
+        if ((bits & TAG_SHORT) != 0) s.append("short ");
+        if ((bits & TAG_LEFT) != 0) s.append("left ");
+        if ((bits & TAG_RIGHT) != 0) s.append("right ");
         return s.toString().trim();
     }
 
@@ -530,50 +531,38 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
                 r[32], r[33]);
     }
 
-    // Written when the hold ends and again at stop, so tags pressed after the hold still get saved
+    // Written when the hold ends and again at stop, so tags pressed after the hold are saved too
     private void save() {
-        // A tag still being pressed or waiting counts too
-        if (pendingSince >= 0) {
-            waitingTags.add(new double[]{pendingTag, pendingSince});
-            pendingSince = -1;
-            updateTags();
-        }
         StringBuilder shotLog = new StringBuilder("ball," + HEADER.replace("\n",
-                ",dip_min_rpm,loops_before_count,result,tag_time_s,speed,accel\n"));
+                ",dip_min_rpm,loops_before_count,speed,accel\n"));
         Formatter shotFormatter = new Formatter(shotLog, Locale.US);
-        int in = 0, missed = 0;
         for (int b = 0; b < ballList.size(); b++) {
             Ball ball = ballList.get(b);
             double[] r = ball.row;
             shotFormatter.format("%d,", b + 1);
             appendRow(shotFormatter, r);
-            String result = tagName(ball.tag);
-            if (ball.tag <= 0) {
-                in++;
-            } else {
-                missed++;
-            }
-            shotFormatter.format(",%.0f,%d,%s,%s,%.1f,%.1f\n", ball.dipMin, ball.loopsBefore, result,
-                    Double.isNaN(ball.tagTime) ? "" : String.format(Locale.US, "%.2f", ball.tagTime),
-                    Math.hypot(r[5], r[6]), Math.hypot(r[30], r[31]));
+            shotFormatter.format(",%.0f,%d,%.1f,%.1f\n", ball.dipMin, ball.loopsBefore, Math.hypot(r[5], r[6]),
+                    Math.hypot(r[30], r[31]));
         }
         if (balls > 0) {
             shotLog.append(String.format(Locale.US,
-                    "# %s, feeds %s, strafe power %.2f, line %.0f: %d balls (%d in, %d missed); rpm err avg %.2f, "
+                    "# %s, feeds %s, strafe power %.2f, line %.0f: %d balls counted, %d tags; rpm err avg %.2f, "
                             + "avg size %.2f, max %.2f; heading err avg %.3f deg, avg size %.3f, max %.3f\n",
                     testName(), feedZone(), radial() ? WorkingBotButtonMap.RADIAL_POWER : WorkingBotButtonMap.STRAFE_POWER,
-                    WorkingBotButtonMap.STRAFE_LINE_DISTANCE, balls, in, missed, sumRpmErr / balls,
+                    WorkingBotButtonMap.STRAFE_LINE_DISTANCE, balls, tagCount, sumRpmErr / balls,
                     sumAbsRpmErr / balls, maxAbsRpmErr, sumHeadingErr / balls, sumAbsHeadingErr / balls,
                     maxAbsHeadingErr));
-        }
-        if (!waitingTags.isEmpty()) {
-            shotLog.append("# ").append(waitingTags.size()).append(" tags with no counted ball left for them\n");
         }
         if (holdPoses > 0) {
             shotLog.append("# Limelight still: ").append(holdSummary()).append('\n');
         }
-        ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile("strafe_shoot_loops.csv"), loopLog.toString());
-        ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile("strafe_shoot_shots.csv"), shotLog.toString());
+        // e.g. strafe_ends_blue_1201_153012_shots.csv. Stopped before play = no name, nothing to save
+        if (fileBase == null) {
+            return;
+        }
+        ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile(fileBase + "_loops.csv"), loopLog.toString());
+        ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile(fileBase + "_shots.csv"), shotLog.toString());
+        ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile(fileBase + "_tags.csv"), tagLog.toString());
     }
 
     @Override
