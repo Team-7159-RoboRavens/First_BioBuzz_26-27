@@ -18,6 +18,7 @@ import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
 import org.firstinspires.ftc.teamcode.MotorPowers;
 import org.firstinspires.ftc.teamcode.Robot;
 import org.firstinspires.ftc.teamcode.BallCounter;
+import org.firstinspires.ftc.teamcode.Shooter.AutoShootCheck;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCounter;
 import org.firstinspires.ftc.teamcode.TeleOp.TeleOpData;
@@ -29,7 +30,7 @@ import java.util.Locale;
 //            bumper = turn the intake to face the nearest flower when not aiming (it doesn't run the transfer), back =
 //            make the current facing forward. No dpad driving. Auto shoot mode (the
 //            default): while RT or LT is held it also shoots by itself once a simulated ball fed now goes in with room
-// Gamepad 2: right trigger intake (1.0, 0.5 while the transfer spins), left trigger reverse (-0.2, -0.5
+// Gamepad 2: right trigger intake (1.0, 0.5 while g2 RB or g1 RT / LT is held), left trigger reverse (-0.2, -0.5
 //            pressed all the way), bumpers transfer (full power), hold x flower, back = relocalize from the Limelight,
 //            a = switch between auto shoot and normal shoot (g2 bumpers only). In auto shoot,
 //            hold right bumper to stop the automatic feeding (left bumper still reverses),
@@ -57,7 +58,7 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double SHOOT_TRANSFER_POWER = 1.0;
     // Intake power while auto shoot feeds and the intake trigger isn't held (same low power as below)
     public static double SHOOT_INTAKE_POWER = 0.5;
-    // g2 right trigger intake power, lower while the transfer spins (g2 bumpers or auto shoot)
+    // g2 right trigger intake power, lower while g2 holds right bumper or g1 holds either trigger
     public static double INTAKE_POWER = 1.0;
     public static double INTAKE_WITH_TRANSFER_POWER = 0.5;
     // g2 left trigger runs the intake backwards: light below OUTTAKE_FULL_TRIGGER, full past it
@@ -66,30 +67,9 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double OUTTAKE_FULL_TRIGGER = 0.95;
     // Triggers past this count as pressed
     public static double INTAKE_TRIGGER_PRESSED = 0.1;
-    // Auto shoot simulates a ball fed now (ShotClearanceModel, the flywheel's measured RPM and the robot's heading and
-    // speed) and feeds when its gap to the opening's closest edge is at least the model's best gap minus
-    // AUTO_SHOOT_BELOW_BEST, but never needs less than AUTO_SHOOT_MIN_GAP or more than AUTO_SHOOT_GOOD_GAP.
-    // Near the best, the gap drops about 0.65 in per RPM off and 0.1-0.9 in per degree off (model, 2026-12-02), so
-    // 2.5 in is about +-3 RPM on a 4.5 in shot. 0.75 is a little over the model's 0.6 in rms fit to watched shots
-    public static boolean AUTO_SHOOT_SIMULATE = true;
-    public static double AUTO_SHOOT_MIN_GAP = 0.75;
-    public static double AUTO_SHOOT_BELOW_BEST = 1.5;
-    public static double AUTO_SHOOT_GOOD_GAP = 2.5;
-    // The simulated ball uses the RPM when it leaves (ShotCalculator.RELEASE_DELAY from now): the flywheel control
-    // pulls the RPM back to its target about like exp(-t / this), seconds. 0 = the RPM measured now.
-    // Logs from 2026-11-27 (20 balls) and 2026-11-30 (strafe run 3), RPM 0.15 s later while > 6 RPM off target:
-    // RPM now 17 / 23 RPM rms off, the target 3.7 / 7.2, this at 0.06 s 3.7 / 7.5. Following the slope was worse
-    // than RPM now (the reading steps 3.1 RPM). Kept a little above 0 so a flywheel that can't get there still shows
-    public static double AUTO_SHOOT_RPM_RECOVERY_TIME = 0.06;
-    // Without the simulation (turned off, or no model this loop): aimed within this many degrees and the flywheel
-    // within this many RPM of its target
-    public static double AUTO_SHOOT_AIM_TOLERANCE_DEG = 2;
-    public static double AUTO_SHOOT_RPM_TOLERANCE = 3;
-    // True = no auto feed while the clearance model says there is no shot from here. False = the old check feeds the
-    // plain aim anyway
-    public static boolean AUTO_SHOOT_BLOCK_NO_SHOT = true;
-    private boolean noShotBlocked = false;
-    public boolean isNoShotBlocked() { return noShotBlocked; }
+    // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
+    private final AutoShootCheck shootCheck = new AutoShootCheck();
+    public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
     // The strafe line runs along x, this many inches from the field center (along y) on the robot's side, measured
@@ -995,52 +975,24 @@ public class WorkingBotButtonMap extends PinpointBM {
     }
 
     // Auto shoot mode, RT or LT held, the flywheel not on the spin up ramp, and a ball fed now would go in with room
-    // to spare (see AUTO_SHOOT_SIMULATE). Without the simulation: aimed at the shot and the flywheel at its RPM
+    // to spare (AutoShootCheck). The model's no shot verdict and simulation only count with automatic RPM
     private boolean isAutoShootReady(double targetRPM) {
-        simGap = Double.NaN;
-        neededGap = Double.NaN;
-        releaseRPM = Double.NaN;
-        noShotBlocked = false;
-        // A held heading is the model's last shot, not one it found from here, so it doesn't shoot on its own
-        if (!autoShootMode || !isAutoShootAllowed() || !lastAiming || shot == null || !shot.valid
-                || shot.modelHeld || robot.isShooterRamping()) {
+        if (!autoShootMode || !isAutoShootAllowed() || !lastAiming) {
+            // Clears the last results
+            shootCheck.isReady(null, false, 0, 0, 0, 0, 0, 0, 0, 0, red, 0, 0, false, 0);
             return false;
         }
-        // The model ran and found no shot from here (its gap is set, but it isn't its answer): the plain aim it falls
-        // back to misses, so the old 2 deg / 3 RPM check below must not feed it. Only with automatic RPM, the
-        // model's verdict is for its own RPM. Without the model this loop (table building) the old check is used
-        noShotBlocked = AUTO_SHOOT_BLOCK_NO_SHOT && automaticRPM && !shot.fromModel && Double.isFinite(shot.clearance);
-        if (noShotBlocked) {
-            return false;
-        }
-        double rpm = robot.getShootRPM();
-        // The model's best gap, only with the clearance model's answer this loop (or the reused one)
-        if (AUTO_SHOOT_SIMULATE && automaticRPM && shot.fromModel && lastPosition != null
-                && Double.isFinite(shot.clearance)) {
-            double tau = AUTO_SHOOT_RPM_RECOVERY_TIME;
-            releaseRPM = tau > 0
-                    ? targetRPM + (rpm - targetRPM) * Math.exp(-ShotCalculator.RELEASE_DELAY / tau) : rpm;
-            simGap = ShotCalculator.checkClearance(lastPosition.xInches, lastPosition.yInches,
-                    lastPosition.headingRadians, velX, velY, accelX, accelY, turnRate, red, releaseRPM);
-            if (Double.isFinite(simGap)) {
-                neededGap = Math.max(AUTO_SHOOT_MIN_GAP,
-                        Math.min(AUTO_SHOOT_GOOD_GAP, shot.clearance - AUTO_SHOOT_BELOW_BEST));
-                return simGap >= neededGap;
-            }
-        }
-        if (Math.abs(lastHeadingError) > Math.toRadians(AUTO_SHOOT_AIM_TOLERANCE_DEG)) {
-            return false;
-        }
-        return Math.abs(rpm - targetRPM) <= AUTO_SHOOT_RPM_TOLERANCE;
+        KalmanPositionFilter.FieldPosition p = lastPosition;
+        return shootCheck.isReady(shot, automaticRPM,
+                p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
+                p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
+                robot.getShootRPM(), targetRPM, robot.isShooterRamping(), lastHeadingError);
     }
 
     // This loop's simulated gap for a ball fed now and the gap auto shoot needs, inches. NaN when not simulated
-    private double simGap = Double.NaN, neededGap = Double.NaN;
-    // RPM the simulated ball used (predicted for when it leaves), NaN when not simulated
-    private double releaseRPM = Double.NaN;
-    public double getReleaseRPM() { return releaseRPM; }
-    public double getSimGap() { return simGap; }
-    public double getNeededGap() { return neededGap; }
+    public double getReleaseRPM() { return shootCheck.releaseRPM; }
+    public double getSimGap() { return shootCheck.simGap; }
+    public double getNeededGap() { return shootCheck.neededGap; }
 
     public boolean isAutoShootMode() { return autoShootMode; }
     public boolean isAutoFeeding() { return autoFeeding; }
@@ -1150,11 +1102,12 @@ public class WorkingBotButtonMap extends PinpointBM {
         boolean autoMode = autoShootMode && isAutoShootAllowed();
         autoFeeding = autoMode && !g2.right_bumper && isAutoShootReady(vals[0]);
         boolean shooting = isShootHeld() || autoFeeding;
-        if (debugTelemetry && Double.isFinite(simGap)) {
+        if (debugTelemetry && Double.isFinite(shootCheck.simGap)) {
             telemetry.addData("Auto shoot", "ball now %.1f in, needs %.1f (best %.1f), rpm at release %.0f%s",
-                    simGap, neededGap, shot.clearance, releaseRPM, autoFeeding ? ", FEEDING" : "");
+                    shootCheck.simGap, shootCheck.neededGap, shot.clearance, shootCheck.releaseRPM,
+                    autoFeeding ? ", FEEDING" : "");
         }
-        if (noShotBlocked) {
+        if (shootCheck.noShotBlocked) {
             // Shown in matches too: the driver should move, the robot won't shoot from here
             telemetry.addData("Auto shoot", "NO SHOT from here (model gap %.1f in), move", shot.clearance);
         }
@@ -1171,8 +1124,10 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
 
         updateBallCount(vals[0], vals[2]);
-        // Low intake power whenever the transfer spins, by g2 or by auto shoot
-        vals[1] = getFixedIntakePower(vals[2] != 0);
+        // Low intake power while g2 holds right bumper or g1 holds either trigger
+        boolean slowIntake = g2.right_bumper
+                || g1.right_trigger > TRIGGER_PRESSED || g1.left_trigger > TRIGGER_PRESSED;
+        vals[1] = getFixedIntakePower(slowIntake);
         if (vals[1] == 0 && shooting) {
             vals[1] = SHOOT_INTAKE_POWER;
         }
@@ -1184,9 +1139,9 @@ public class WorkingBotButtonMap extends PinpointBM {
     }
 
     // g2 triggers, fixed powers instead of scaling with how far they're pressed. Right trigger wins over left
-    private double getFixedIntakePower(boolean transferOn) {
+    private double getFixedIntakePower(boolean slow) {
         if (g2.right_trigger > INTAKE_TRIGGER_PRESSED) {
-            return transferOn ? INTAKE_WITH_TRANSFER_POWER : INTAKE_POWER;
+            return slow ? INTAKE_WITH_TRANSFER_POWER : INTAKE_POWER;
         }
         if (g2.left_trigger > INTAKE_TRIGGER_PRESSED) {
             return g2.left_trigger >= OUTTAKE_FULL_TRIGGER ? OUTTAKE_FULL_POWER : OUTTAKE_LIGHT_POWER;

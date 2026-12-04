@@ -1,0 +1,75 @@
+package org.firstinspires.ftc.teamcode.Shooter;
+
+// Decides if a ball fed now goes in. Teleop's auto shoot (WorkingBotButtonMap) and the auto volleys both use it
+public class AutoShootCheck {
+    // Simulates a ball fed now (ShotClearanceModel, the flywheel's measured RPM and the robot's heading and speed) and
+    // feeds when its gap to the opening's closest edge is at least the model's best gap minus BELOW_BEST, but never
+    // needs less than MIN_GAP or more than GOOD_GAP.
+    // Near the best, the gap drops about 0.65 in per RPM off and 0.1-0.9 in per degree off (model, 2026-12-02), so
+    // 2.5 in is about +-3 RPM on a 4.5 in shot. 0.75 is a little over the model's 0.6 in rms fit to watched shots
+    public static boolean SIMULATE = true;
+    public static double MIN_GAP = 0.75;
+    public static double BELOW_BEST = 1.5;
+    public static double GOOD_GAP = 2.5;
+    // The simulated ball uses the RPM when it leaves (ShotCalculator.RELEASE_DELAY from now): the flywheel control
+    // pulls the RPM back to its target about like exp(-t / this), seconds. 0 = the RPM measured now.
+    // Logs from 2026-11-27 (20 balls) and 2026-11-30 (strafe run 3), RPM 0.15 s later while > 6 RPM off target:
+    // RPM now 17 / 23 RPM rms off, the target 3.7 / 7.2, this at 0.06 s 3.7 / 7.5. Following the slope was worse
+    // than RPM now (the reading steps 3.1 RPM). Kept a little above 0 so a flywheel that can't get there still shows
+    public static double RPM_RECOVERY_TIME = 0.06;
+    // Most RPM the predicted release RPM may differ from the RPM measured now. Not yet tuned from logs
+    public static double MAX_RELEASE_RPM_CHANGE = 5;
+    // Without the simulation (turned off, or no model this loop): aimed within this many degrees and the flywheel
+    // within this many RPM of its target
+    public static double AIM_TOLERANCE_DEG = 2;
+    public static double RPM_TOLERANCE = 3;
+    // True = no feed while the clearance model says there is no shot from here. False = the old check feeds the
+    // plain aim anyway
+    public static boolean BLOCK_NO_SHOT = true;
+
+    // Last check's simulated gap for a ball fed now and the gap it needs, inches. NaN when not simulated
+    public double simGap = Double.NaN, neededGap = Double.NaN;
+    // RPM the simulated ball used (predicted for when it leaves), NaN when not simulated
+    public double releaseRPM = Double.NaN;
+    // Last check found no shot from here at all
+    public boolean noShotBlocked = false;
+
+    // shot: this loop's ShotCalculator.solve(). modelRPM: the flywheel follows the model's RPM, so its verdict counts.
+    // Pose and speed are Pedro inches, radians, in/s, rad/s. headingError: aim heading minus robot heading, radians
+    public boolean isReady(ShotCalculator.Shot shot, boolean modelRPM, double x, double y, double heading,
+                           double vx, double vy, double ax, double ay, double omega, boolean red,
+                           double rpm, double targetRPM, boolean ramping, double headingError) {
+        simGap = Double.NaN;
+        neededGap = Double.NaN;
+        releaseRPM = Double.NaN;
+        noShotBlocked = false;
+        // A held heading is the model's last shot, not one it found from here, so it doesn't shoot on its own
+        if (shot == null || !shot.valid || shot.modelHeld || ramping) {
+            return false;
+        }
+        // The model ran and found no shot from here (its gap is set, but it isn't its answer): the plain aim it falls
+        // back to misses, so the old 2 deg / 3 RPM check below must not feed it. Without the model this loop (table
+        // building) the old check is used
+        noShotBlocked = BLOCK_NO_SHOT && modelRPM && !shot.fromModel && Double.isFinite(shot.clearance);
+        if (noShotBlocked) {
+            return false;
+        }
+        // The model's best gap, only with the clearance model's answer this loop (or the reused one)
+        if (SIMULATE && modelRPM && shot.fromModel && Double.isFinite(x) && Double.isFinite(shot.clearance)) {
+            double tau = RPM_RECOVERY_TIME;
+            releaseRPM = tau > 0
+                    ? targetRPM + (rpm - targetRPM) * Math.exp(-ShotCalculator.RELEASE_DELAY / tau) : rpm;
+            double maxChange = Math.max(0, MAX_RELEASE_RPM_CHANGE);
+            releaseRPM = Math.max(rpm - maxChange, Math.min(rpm + maxChange, releaseRPM));
+            simGap = ShotCalculator.checkClearance(x, y, heading, vx, vy, ax, ay, omega, red, releaseRPM);
+            if (Double.isFinite(simGap)) {
+                neededGap = Math.max(MIN_GAP, Math.min(GOOD_GAP, shot.clearance - BELOW_BEST));
+                return simGap >= neededGap;
+            }
+        }
+        if (Math.abs(headingError) > Math.toRadians(AIM_TOLERANCE_DEG)) {
+            return false;
+        }
+        return Math.abs(rpm - targetRPM) <= RPM_TOLERANCE;
+    }
+}

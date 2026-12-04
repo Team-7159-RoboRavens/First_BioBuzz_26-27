@@ -156,6 +156,12 @@ public class AutoMechanisms {
         setIntake(INTAKE_WITH_TRANSFER_POWER);
     }
 
+    // Stops the transfer and intake between balls, the flywheel keeps its RPM
+    public void pauseFeed() {
+        resetFeeder();
+        setIntake(0.0);
+    }
+
     public void intake() {
         resetFeeder();
         stopFlywheel();

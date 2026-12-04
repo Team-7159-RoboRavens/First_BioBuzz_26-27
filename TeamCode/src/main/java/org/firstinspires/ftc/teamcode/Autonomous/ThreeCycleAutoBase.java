@@ -3,6 +3,7 @@ package org.firstinspires.ftc.teamcode.Autonomous;
 import com.pedropathing.algorithm.Foresight;
 import com.pedropathing.follower.Follower;
 import com.pedropathing.math.Pose;
+import com.pedropathing.math.Velocity;
 import com.pedropathing.paths.Path;
 import com.pedropathing.paths.interpolator.Interpolator;
 import com.pedropathing.utils.Angle;
@@ -12,6 +13,7 @@ import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
 import org.firstinspires.ftc.teamcode.Autonomous.Essentials.Constants;
 import org.firstinspires.ftc.teamcode.Limelight.HiveTracker;
+import org.firstinspires.ftc.teamcode.Shooter.AutoShootCheck;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCounter;
 import org.firstinspires.ftc.teamcode.TeleOp.TeleOpData;
@@ -120,6 +122,17 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double REAIM_TOLERANCE_DEG = 1;
     protected static final double REAIM_TIMEOUT = 0.6;
 
+    // ---------------- Teleop's auto shoot check ----------------
+    // Feeds only while teleop's check (Shooter/AutoShootCheck) says a ball fed now goes in, also between balls.
+    // false = the old timing: feed once at speed, then the whole feed time
+    protected static final boolean USE_SHOOT_CHECK = true;
+    // After the old timing would feed, waits at most this long for the check, then feeds the rest of the volley
+    // without it (the check may never pass at a hand tuned pose). Also the longest pause between balls
+    protected static final double SHOOT_CHECK_MAX_WAIT = 0.5;
+    // Same speed smoothing as teleop (WorkingBotButtonMap), seconds
+    protected static final double VELOCITY_SMOOTHING_TIME = 0.03;
+    protected static final double ACCELERATION_SMOOTHING_TIME = 0.09;
+
     // Flywheel RPM for the preload volley, the RPM for volleys 2 and 3 is set per alliance (getShot2RPM / getShot3RPM)
     protected static final double FIRST_SHOT_RPM = 192;
 
@@ -190,6 +203,20 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private double reaimStartTime;
     // Added to this volley's RPM after a correction
     private double rpmCorrection = 0;
+    // Teleop's auto shoot check and its state for the current volley
+    private final AutoShootCheck shootCheck = new AutoShootCheck();
+    // Old timing ready since, check not passing since (-1 while it passes), check given up for this volley
+    private double oldReadySince = -1;
+    private double checkWaitSince = -1;
+    private boolean checkGivenUp = false;
+    // Seconds actually fed this volley, and the last runShoot() time
+    private double fedTime = 0;
+    private double lastShootTime = -1;
+    // Heading the robot holds for this volley after a Limelight correction, NaN = the planned pose's
+    private double volleyHeading = Double.NaN;
+    // Smoothed field speed (in/s), acceleration (in/s^2) and turn rate (rad/s), like teleop
+    private double velX, velY, accelX, accelY, turnRate;
+    private double lastVelocityTime = -1;
     private double lastLogTime = 0;
     // Reused for the ShotRPM log line
     private final StringBuilder shotLogLine = new StringBuilder(96);
@@ -600,6 +627,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         Pose correctedAim = aimedPose(corrected.x(), corrected.y(), red);
         double headingChange = Math.IEEEremainder(correctedAim.heading() - plannedAim.heading(), 2 * Math.PI);
         reaimHeading = Angle.normalize(here.heading() + headingChange);
+        volleyHeading = reaimHeading;
         double rpmChange = aimedRPM(correctedAim, red) - aimedRPM(plannedAim, red);
         rpmCorrection = Math.max(-RELOCALIZE_MAX_RPM_CHANGE, Math.min(RELOCALIZE_MAX_RPM_CHANGE, rpmChange));
 
@@ -635,22 +663,60 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 mechanisms.spinUpFlywheel(volleyRPM(pathState));
                 ready = updateAtSpeed(volleyRPM(pathState), opModeTimer.seconds()) >= 0 || t >= MAX_RPM_WAIT;
             }
-            // Don't feed into a CELL that is down or moving
-            if (waitForUpBefore(pathState) && !hiveUpHere()) {
-                ready = false;
+            // Not placed yet, or a CELL that is down or moving
+            if (!placed || (waitForUpBefore(pathState) && !hiveUpHere())) {
+                return false;
             }
-            if (!ready || !placed) {
+            if (USE_SHOOT_CHECK) {
+                // Teleop's check decides, the old timing only feeds after it has waited SHOOT_CHECK_MAX_WAIT
+                if (!ready) {
+                    oldReadySince = -1;
+                } else if (oldReadySince < 0) {
+                    oldReadySince = t;
+                }
+                boolean checkReady = isShootCheckReady();
+                if (!checkReady && ready && t - oldReadySince >= SHOOT_CHECK_MAX_WAIT) {
+                    giveUpShootCheck("before the first ball");
+                }
+                ready = checkReady || checkGivenUp;
+            }
+            if (!ready) {
                 return false;
             }
             feedStartTime = t;
+            lastShootTime = t;
+            fedTime = 0;
+            checkWaitSince = -1;
             shotCounter.reset();
             lastLoggedShots = 0;
             jiggleStartTime = -1;
-            Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs%s",
+            Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs%s%s",
                     pathState, mechanisms.getFlywheelRPM(), opModeTimer.seconds(),
-                    mechanisms.isFlywheelRamping() ? " (still ramping)" : ""));
+                    mechanisms.isFlywheelRamping() ? " (still ramping)" : "", shootCheckText()));
         }
-        mechanisms.shoot();
+        // Pauses the feed while the check doesn't pass (the RPM dip after a ball), not while jiggling
+        boolean feed = true;
+        if (USE_SHOOT_CHECK && !checkGivenUp && jiggleStartTime < 0) {
+            if (isShootCheckReady()) {
+                checkWaitSince = -1;
+            } else {
+                if (checkWaitSince < 0) {
+                    checkWaitSince = t;
+                }
+                if (t - checkWaitSince >= SHOOT_CHECK_MAX_WAIT) {
+                    giveUpShootCheck("between balls");
+                } else {
+                    feed = false;
+                }
+            }
+        }
+        if (feed) {
+            mechanisms.shoot();
+            fedTime += t - lastShootTime;
+        } else {
+            mechanisms.pauseFeed();
+        }
+        lastShootTime = t;
         double rpm = mechanisms.getFlywheelRPM();
         double target = volleyRPM(pathState);
         shotCounter.update(rpm, target, t, !mechanisms.isFlywheelRamping());
@@ -672,12 +738,20 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         appendFixed(line, target, 10);
         line.append(" shots=").append(shots);
         if (jiggleStartTime >= 0) line.append(" jiggle");
+        if (!feed) line.append(" paused");
+        if (Double.isFinite(shootCheck.simGap)) {
+            line.append(" gap=");
+            appendFixed(line, shootCheck.simGap, 10);
+            line.append(" needs=");
+            appendFixed(line, shootCheck.neededGap, 10);
+        }
         Log.i("ShotRPM", line.toString());
 
         if (shots >= BALLS_PER_VOLLEY) {
             return endVolley("all " + shots + " balls counted");
         }
-        if (t < feedStartTime + feedTime) {
+        // Only time spent feeding counts, not the check's pauses
+        if (fedTime < feedTime) {
             return false;
         }
         if (!JIGGLE_ENABLED) {
@@ -704,6 +778,65 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             startJiggleMove(t);
         }
         return false;
+    }
+
+    // Teleop's auto shoot check on the robot as it is now, at this volley's RPM and aim
+    private boolean isShootCheckReady() {
+        Pose p = follower.pose();
+        boolean red = isRed();
+        // The model's best shot from here, only its gap is used: the RPM and heading stay the hand tuned ones
+        ShotCalculator.Shot best = ShotCalculator.solve(p.x(), p.y(), p.heading(), velX, velY, accelX, accelY,
+                turnRate, red);
+        double aim = Double.isNaN(volleyHeading) ? here.heading() : volleyHeading;
+        double headingError = Math.IEEEremainder(aim - p.heading(), 2 * Math.PI);
+        return shootCheck.isReady(best, true, p.x(), p.y(), p.heading(), velX, velY, accelX, accelY, turnRate, red,
+                mechanisms.getFlywheelRPM(), volleyRPM(pathState), mechanisms.isFlywheelRamping(), headingError);
+    }
+
+    // Feeds the rest of this volley without the check
+    private void giveUpShootCheck(String when) {
+        checkGivenUp = true;
+        Log.i("ThreeCycleAutoBase", String.format(Locale.US,
+                "%s shoot check not passing %s after %.2fs, feeding anyway%s", pathState, when, SHOOT_CHECK_MAX_WAIT, shootCheckText()));
+    }
+
+    // The check's last gap for the log
+    private String shootCheckText() {
+        if (!USE_SHOOT_CHECK) {
+            return "";
+        }
+        if (shootCheck.noShotBlocked) {
+            return ", check: model finds no shot here";
+        }
+        if (!Double.isFinite(shootCheck.simGap)) {
+            return ", check: no simulation";
+        }
+        return String.format(Locale.US, ", check: gap %.1f in, needs %.1f, release rpm %.0f",
+                shootCheck.simGap, shootCheck.neededGap, shootCheck.releaseRPM);
+    }
+
+    // Follower speed smoothed like teleop, plus a smoothed acceleration, for the shoot check
+    private void updateVelocity() {
+        double now = opModeTimer.seconds();
+        double dt = lastVelocityTime < 0 ? 0 : now - lastVelocityTime;
+        lastVelocityTime = now;
+        Velocity v = follower.velocity();
+        double velocityBlend = blend(dt, VELOCITY_SMOOTHING_TIME);
+        double accelBlend = blend(dt, ACCELERATION_SMOOTHING_TIME);
+        double newVelX = velX + velocityBlend * (v.vx - velX);
+        double newVelY = velY + velocityBlend * (v.vy - velY);
+        if (dt > 1e-3) {
+            accelX += accelBlend * ((newVelX - velX) / dt - accelX);
+            accelY += accelBlend * ((newVelY - velY) / dt - accelY);
+        }
+        turnRate += velocityBlend * (v.omega - turnRate);
+        velX = newVelX;
+        velY = newVelY;
+    }
+
+    // 0 to 1, how much of a new reading to blend in after dt for this smoothing time
+    private static double blend(double dt, double smoothingTime) {
+        return smoothingTime <= 0 ? 1 : 1 - Math.exp(-Math.max(0, dt) / smoothingTime);
     }
 
     // Appends v rounded to 1 / scale (scale 10 = one decimal), like %.1f
@@ -954,6 +1087,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         relocalizeStage = RelocalizeStage.LOOKING;
         relocalizeStartTime = -1;
         rpmCorrection = 0;
+        volleyHeading = Double.NaN;
+        oldReadySince = -1;
+        checkWaitSince = -1;
+        checkGivenUp = false;
         if (hive != null) {
             hive.setTrackPose(false);
         }
@@ -977,6 +1114,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         follower = Constants.createFollower(hardwareMap);
         mechanisms = new AutoMechanisms(hardwareMap);
         shotCounter = new ShotCounter(mechanisms.getFlywheel());
+        if (USE_SHOOT_CHECK) {
+            // The shoot check's model, the saved table or one built in the background like teleop
+            ShotCalculator.loadOrBuildModelTable();
+        }
         follower.setPose(getStartPose());
         here = getStartPose();
         mechanisms.raiseFlower();
@@ -1016,6 +1157,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     public void start() {
         opModeTimer.reset();
         lastLogTime = 0;
+        lastVelocityTime = -1;
+        velX = velY = accelX = accelY = turnRate = 0;
         pathReports.clear();
         here = getStartPose();
         extraDone = false;
@@ -1026,6 +1169,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     public void loop() {
         clearBulkCache();
         follower.update();
+        if (USE_SHOOT_CHECK) {
+            updateVelocity();
+        }
         if (hive != null) {
             hive.update();
         }
