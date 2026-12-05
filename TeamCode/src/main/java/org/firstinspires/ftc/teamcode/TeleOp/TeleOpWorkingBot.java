@@ -12,9 +12,13 @@ import org.firstinspires.ftc.teamcode.MotorPowers;
 import org.firstinspires.ftc.teamcode.Robot;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
-import com.qualcomm.robotcore.util.ReadWriteFile;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.Formatter;
 import java.util.List;
 import java.util.Locale;
@@ -34,7 +38,13 @@ public abstract class TeleOpWorkingBot extends OpMode{
     MotorPowers mp;
     double[] vals;
 
-    // Log: a row every LOG_EVERY loops (about 10 per second), saved to <OpMode>_<MMdd_HHmmss>_log.csv at stop
+    // Log: a row every LOG_EVERY loops (about 10 per second), saved to <OpMode>_<MMdd_HHmmss>_log.csv
+    // New rows and tags are added to the files every SAVE_SECONDS on a background thread, so a run that ends
+    // without stop() (lost connection, app restart) keeps all but the last few seconds
+    public static double SAVE_SECONDS = 10;
+    private final ElapsedTime saveTimer = new ElapsedTime();
+    private int savedLogChars = 0, savedTagChars = 0;
+    private ExecutorService saver;
     private static final int LOG_EVERY = 5;
     private static final int MAX_LOG_ROWS = 6000;
     private final StringBuilder log = new StringBuilder();
@@ -50,6 +60,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
     // Slowest button map / output time since the last log row, ms, and the button map's own parts
     private double maxButtonMapMs = 0, maxOutputMs = 0;
     private final double[] sectionMs = new double[6];
+    private final int[] limelightRow = new int[4];
+    private final double[] counterRejects = new double[3];
     // The battery read is its own hub command and only shows on telemetry / the log, so it is read twice a second
     private static final double VOLTAGE_READ_SECONDS = 0.5;
     private final ElapsedTime voltageTimer = new ElapsedTime();
@@ -93,6 +105,11 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // Own file names per run (op mode name + start time), so several runs in a row can be pulled at once
             fileBase = getClass().getSimpleName() + "_"
                     + new java.text.SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new java.util.Date());
+            saveTimer.reset();
+        }
+        if (saveTimer.seconds() > SAVE_SECONDS) {
+            saveTimer.reset();
+            saveNew();
         }
         bm.setLogClock(matchTime.seconds());
         if (lastLoopEndNanos != 0) {
@@ -194,7 +211,7 @@ public abstract class TeleOpWorkingBot extends OpMode{
         return !isMatch();
     }
 
-    // One CSV row, kept in memory, the file is only written in stop()
+    // One CSV row, kept in memory, added to the file every SAVE_SECONDS and in stop()
     private void logSample(double shootRPM) {
         if (logRows >= MAX_LOG_ROWS) {
             return;
@@ -208,12 +225,21 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // bulk reads land here, filter_ms: Kalman update and speed), and the rest of loop(): tune_ms heading hold,
             // drive_ms drive motor writes, flywheel_ms flywheel control and write, intake_ms intake (and its current
             // read), servo_ms transfer and flower, rest_ms log row and telemetry, inside_ms all of loop(), sdk_ms the
-            // time between loops (the SDK sending telemetry and reading gamepads). Rest and inside are one row late
+            // time between loops (the SDK sending telemetry and reading gamepads). Rest and inside are one row late.
+            // Limelight since the last row: ll_conn 1 = it answers, ll_results new results (with or without tags; 0 while
+            // it answers = no frames), ll_frames frames with tags solved, ll_used poses the filter took, ll_tags most
+            // tags in one frame, ll_pipe pipeline of the latest result, ll_why why the last solved frame wasn't used
+            // (no tags, not HIVE ids, camera height off, CELL moving, heading check, tilt, outlier).
+            // ShotCounter dips that didn't count since the last row: sc_slow RPM sagged slowly (MAX_DROP_TIME), sc_low_amps
+            // current under CONFIRM_AMPS, sc_amps the highest current read in those
+            String status = bm.getLimelightStatus();
+            log.append("# limelight ").append(status.isEmpty() ? "status not read at init" : status).append('\n');
             log.append("time_s,voltage,loop_ms_max,lf,rf,lb,rb,shoot_target_rpm,shoot_rpm,intake,intake_amps,heading_locked,balls,"
                     + "x,y,heading_deg,aim_err_deg,shot_distance,from_model,ll_result,pos_sigma,"
                     + "pinpoint_ms,position_ms,aim_ms,buttonmap_ms,output_ms,aiming,feed,"
                     + "limelight_ms,slip_ms,filter_ms,tune_ms,drive_ms,flywheel_ms,intake_ms,servo_ms,rest_ms,inside_ms,sdk_ms,"
-                    + "shots_counted,sim_gap,needed_gap,best_gap,release_rpm,model_held,no_shot_blocked\n");
+                    + "shots_counted,sim_gap,needed_gap,best_gap,release_rpm,model_held,no_shot_blocked,"
+                    + "ll_conn,ll_results,ll_frames,ll_used,ll_tags,ll_pipe,ll_why,sc_slow,sc_low_amps,sc_amps\n");
         }
         logFormatter.format("%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.2f,%.1f,%d,%d",
                 matchTime.seconds(), lastVoltage, maxLoopSinceLog(), mp.lf, mp.rf, mp.lb, mp.rb,
@@ -253,6 +279,11 @@ public abstract class TeleOpWorkingBot extends OpMode{
         log.append(shot != null && shot.modelHeld ? ",1" : ",0");
         // 1 = auto shoot held back because the model found no shot from here
         log.append(bm.isNoShotBlocked() ? ",1" : ",0");
+        String why = bm.takeLimelightRow(limelightRow);
+        logFormatter.format(",%d,%d,%d,%d,%d,%d,%s", bm.isLimelightConnected() ? 1 : 0, limelightRow[0], limelightRow[1],
+                limelightRow[2], limelightRow[3], bm.getLimelightPipeline(), why);
+        bm.takeShotCounterRejects(counterRejects);
+        logFormatter.format(",%.0f,%.0f,%.2f", counterRejects[0], counterRejects[1], counterRejects[2]);
         log.append('\n');
         maxButtonMapMs = 0;
         maxOutputMs = 0;
@@ -272,14 +303,54 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // Stopped before play
             return;
         }
-        // e.g. TeleOpWorkingBotBlue_1201_153012_log.csv
-        if (logRows > 0) {
-            File logFile = AppUtil.getInstance().getSettingsFile(fileBase + "_log.csv");
-            ReadWriteFile.writeFile(logFile, log.toString());
+        saveNew();
+        if (saver != null) {
+            saver.shutdown();
+            try {
+                saver.awaitTermination(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
+    }
+
+    // Adds what's new since the last save to the end of the files, e.g. TeleOpWorkingBotBlue_1201_153012_log.csv.
+    // Only the new text is copied here, the writing is on the saver thread, in order
+    private void saveNew() {
+        if (logRows == 0) {
+            return;
+        }
+        String newLog = log.length() > savedLogChars ? log.substring(savedLogChars) : "";
+        savedLogChars = log.length();
+        String newTags = "";
         if (bm != null && bm.tagShots) {
-            // g2 presses, shot tags and every detected shot, same clock as the _log file
-            ReadWriteFile.writeFile(AppUtil.getInstance().getSettingsFile(fileBase + "_tags.csv"), bm.getTagEvents());
+            String tags = bm.getTagEvents();
+            newTags = tags.length() > savedTagChars ? tags.substring(savedTagChars) : "";
+            savedTagChars = tags.length();
+        }
+        if (newLog.isEmpty() && newTags.isEmpty()) {
+            return;
+        }
+        if (saver == null) {
+            saver = Executors.newSingleThreadExecutor();
+        }
+        final File logFile = AppUtil.getInstance().getSettingsFile(fileBase + "_log.csv");
+        final File tagFile = AppUtil.getInstance().getSettingsFile(fileBase + "_tags.csv");
+        final String logPart = newLog, tagPart = newTags;
+        saver.execute(() -> {
+            appendTo(logFile, logPart);
+            appendTo(tagFile, tagPart);
+        });
+    }
+
+    private static void appendTo(File file, String text) {
+        if (text.isEmpty()) {
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(file, true)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            // A failed save only loses log rows, never stops the robot
         }
     }
 }

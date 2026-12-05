@@ -19,7 +19,6 @@ public class AutoMechanisms {
     public static final String FLYWHEEL_NAME = "shootMotor";
     public static final String INTAKE_MOTOR_NAME = "intakeMotor";
     public static final String SHOOT_FEED_SERVO_NAME = "transferServo";
-    public static final String INTAKE_SERVO_RIGHT_NAME = "intakeServoRight";
 
     // Flywheel encoder ticks per output revolution
     public static final double FLYWHEEL_TICKS_PER_REV = 383.6;
@@ -39,7 +38,6 @@ public class AutoMechanisms {
     private final DcMotorEx flywheel;
     public final DcMotorEx intakeMotor;
     private final CRServo transferServo;
-    private final CRServo intakeServoRight;
     // Power ramp then RPM control, so the first shot doesn't overshoot
     private final FlywheelSpinUp flywheelSpinUp;
     // Own feedforward + recovery control, used instead of the spin up when Robot.USE_CUSTOM_FLYWHEEL is on
@@ -63,7 +61,6 @@ public class AutoMechanisms {
         flywheel.setDirection(DcMotorSimple.Direction.REVERSE);
         intakeMotor = hardwareMap.get(DcMotorEx.class, INTAKE_MOTOR_NAME);
         transferServo = hardwareMap.get(CRServo.class, SHOOT_FEED_SERVO_NAME);
-        intakeServoRight = hardwareMap.get(CRServo.class, INTAKE_SERVO_RIGHT_NAME);
 
         flywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         flywheel.setPIDFCoefficients(
@@ -87,8 +84,6 @@ public class AutoMechanisms {
     private double flywheelRPM = 0;
     private boolean feederOn = true;
     private double flowerPosition = Double.NaN;
-    // Nothing else drives the right intake servo, so its stop is only sent once
-    private boolean intakeServoRightStopped = false;
 
     public void spinUpFlywheel(double rpm) {
         setFlywheelRPM(rpm);
@@ -168,6 +163,12 @@ public class AutoMechanisms {
         setIntake(INTAKE_POWER);
     }
 
+    // Full intake with the transfer on, picks up a flower while still shooting
+    public void intakeAndShoot() {
+        extendFeeder();
+        setIntake(INTAKE_POWER);
+    }
+
     // Intake without stopping the flywheel, for intaking between two volleys
     public void intakeKeepFlywheel() {
         resetFeeder();
@@ -188,7 +189,8 @@ public class AutoMechanisms {
     }
 
     public void raiseFlower(){
-        setFlower(0.4);
+        // 1/22 of the way from 0.40 to down
+        setFlower(0.40 + (0.90 - 0.40) / 22);
     }
 
     // Some states call these every loop, only send a new position
@@ -208,10 +210,6 @@ public class AutoMechanisms {
 
     public void stopIntake() {
         setIntake(0.0);
-        if (!intakeServoRightStopped) {
-            intakeServoRight.setPower(0.0);
-            intakeServoRightStopped = true;
-        }
     }
 
     public void stopFlywheel() {

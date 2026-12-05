@@ -1,5 +1,7 @@
 package org.firstinspires.ftc.teamcode.Limelight;
 
+import android.util.Log;
+
 import com.pedropathing.math.Pose;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.util.ElapsedTime;
@@ -16,6 +18,9 @@ public class HiveTracker {
     public static double CHECK_INTERVAL = 0.25;
     // A new CELL state has to be read this many frames in a row before it is saved, so one bad frame can't flip it
     public static int STABLE_READS = 2;
+    // The watched CELL counts as down after this many Limelight results in a row without its tags (a down CELL's tags
+    // can't be seen). Results come at most POLL_RATE_HZ (20) a second
+    public static int MISSING_READS_FOR_DOWN = 10;
 
     private final Limelight limelight;
     private final calculatePosition tags;
@@ -27,6 +32,9 @@ public class HiveTracker {
     private final double[] savedTime = {-1, -1};
     private final int[] pending = {UNKNOWN, UNKNOWN};
     private final int[] pendingCount = {0, 0};
+    // CELL the robot is aimed at (-1 = none) and its results in a row without its tags
+    private int watchedCell = -1;
+    private final int[] missingCount = {0, 0};
 
     // While true every loop reads the Limelight and each new frame is also solved for the robot pose
     private boolean trackPose = false;
@@ -41,8 +49,18 @@ public class HiveTracker {
 
     // Call every loop, only reads the Limelight every CHECK_INTERVAL unless the pose is tracked
     public void update() {
-        if (trackPose || timer.seconds() - lastCheck >= CHECK_INTERVAL) {
+        if (trackPose || watchedCell >= 0 || timer.seconds() - lastCheck >= CHECK_INTERVAL) {
             check();
+        }
+    }
+
+    // Robot is aimed at the CELL on this side (Pedro y), so not seeing its tags means it is down. NaN = not aimed.
+    // While set the Limelight is read every loop
+    public void setWatchedCell(double pedroY) {
+        int cell = Double.isNaN(pedroY) ? -1 : (pedroY > 72 ? 1 : 0);
+        if (cell != watchedCell) {
+            watchedCell = cell;
+            missingCount[0] = missingCount[1] = 0;
         }
     }
 
@@ -69,7 +87,12 @@ public class HiveTracker {
     public void check() {
         lastCheck = timer.seconds();
         limelight.update();
+        int results = limelight.takeNewResults();
         if (!limelight.isNewFrame()) {
+            // New results without any tags
+            if (results > 0 && watchedCell >= 0) {
+                countMissing(watchedCell, results);
+            }
             return;
         }
         tags.updateTagPosition();
@@ -85,8 +108,12 @@ public class HiveTracker {
         // Tags not in view, keep what was saved
         if (state == UNKNOWN) {
             pendingCount[cell] = 0;
+            if (cell == watchedCell) {
+                countMissing(cell, 1);
+            }
             return;
         }
+        missingCount[cell] = 0;
         if (state == pending[cell]) {
             pendingCount[cell]++;
         } else {
@@ -96,6 +123,15 @@ public class HiveTracker {
         if (pendingCount[cell] >= STABLE_READS) {
             saved[cell] = state;
             savedTime[cell] = timer.seconds();
+        }
+    }
+
+    private void countMissing(int cell, int results) {
+        missingCount[cell] += results;
+        if (missingCount[cell] >= MISSING_READS_FOR_DOWN && saved[cell] != DOWN) {
+            saved[cell] = DOWN;
+            savedTime[cell] = timer.seconds();
+            Log.i("HiveTracker", "CELL " + cell + " tags not seen for " + missingCount[cell] + " results, counted as down");
         }
     }
 

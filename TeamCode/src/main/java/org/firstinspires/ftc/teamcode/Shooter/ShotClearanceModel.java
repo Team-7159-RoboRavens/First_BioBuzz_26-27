@@ -9,8 +9,13 @@ public class ShotClearanceModel {
     // Ball speed leaving the shooter for each RPM, in/s, and its angle up from flat
     // Refit from 17 standing teleop shots at 37-65 in (2026-11-30): at 1.15 / DRAG 0.00122 the model aimed every shot
     // 7 in above the lip, but they went in at the top center (37-50 in) or hit the top bar (54-65 in). Fitting speed
-    // and drag to that put the logged shots within 0.6 in rms of what was watched, and cut the model's RPM 5-11
-    public static double BALL_SPEED_PER_RPM = 1.156;
+    // and drag to that put the logged shots within 0.6 in rms of what was watched, and cut the model's RPM 5-11.
+    // 2026-12-04 teleop: 11 tagged standing shots at 38 and 49 in all hit the bottom bar or just over / under it.
+    // Alone they fit 1.118, but that gives the old settings' RPM, which went 11 in over the lip on 2026-11-30. Between
+    // the two days (lip ~181 / top ~190 RPM at 38 in, ~192 / ~200 at 49 in): 1.14 aims 186 / 195, about +3 RPM.
+    // 2026-12-04 second run at 1.14: shots at 185-191 RPM, 38-44 in, went in or just over the lip (4 tagged "a little
+    // short", 5 "in" at the same RPM), still a little low. 1.13: +1.6 RPM at 38-42 in, +1.8 at 49 in
+    public static double BALL_SPEED_PER_RPM = 1.13;
     public static double LAUNCH_ANGLE_DEG = 72;
     // Air drag, 1/in: 0.00122 is a 2.8 in, 0.055 lb ball with a drag coefficient of 0.5. The refit gave 0.00037: far
     // shots carried further than that drag allows

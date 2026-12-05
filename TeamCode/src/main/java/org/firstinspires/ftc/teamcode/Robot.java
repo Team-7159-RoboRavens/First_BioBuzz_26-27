@@ -330,6 +330,7 @@ public class Robot {
      * @param mp per-wheel motor powers to apply to the drivetrain
      */
     public void setPowers(MotorPowers mp) {
+        resendNextIfDue();
         sentDrivePower[0] = sendPower(leftFront, sentDrivePower[0], mp.lf);
         sentDrivePower[1] = sendPower(rightFront, sentDrivePower[1], mp.rf);
         sentDrivePower[2] = sendPower(leftBack, sentDrivePower[2], mp.lb);
@@ -345,6 +346,34 @@ public class Robot {
     // Last transfer servo power and flower servo position sent, NaN so the first one always goes out
     private double sentShootFeedPower = Double.NaN;
     private double sentFlowerPosition = Double.NaN;
+
+    // Each drive motor, the intake, the transfer and the flower get their last command sent again about this often, one
+    // output at a time so no loop gets them all. 2026-12-04: brownouts (6 V) made the hubs drop commands, and a power
+    // that then stayed the same (a strafe at full power, the transfer on) was never sent again. 0 = never
+    public static double RESEND_SECONDS = 0.5;
+    private static final int RESEND_OUTPUTS = 7;
+    private int resendIndex = 0;
+    private long lastResendNanos = 0;
+
+    // Forgets one output's last sent value when its turn is due, so its next call sends it again
+    private void resendNextIfDue() {
+        long now = System.nanoTime();
+        if (RESEND_SECONDS <= 0 || now - lastResendNanos < RESEND_SECONDS * 1e9 / RESEND_OUTPUTS) {
+            return;
+        }
+        lastResendNanos = now;
+        int i = resendIndex;
+        resendIndex = (resendIndex + 1) % RESEND_OUTPUTS;
+        if (i < 4) {
+            sentDrivePower[i] = Double.NaN;
+        } else if (i == 4) {
+            sentIntakePower = Double.NaN;
+        } else if (i == 5) {
+            sentShootFeedPower = Double.NaN;
+        } else {
+            sentFlowerPosition = Double.NaN;
+        }
+    }
 
     // Sends the power if it changed enough, returns the power the motor now has
     private double sendPower(DcMotor motor, double sent, double power) {
@@ -411,8 +440,8 @@ public class Robot {
     }
     // Teleop calls this every loop, so the servo command is only sent when the position changes
     public void setFlowerState(double val) {
-        // 0.90 is down, 0.40 is up
-        double position = val == 1 ? 0.90 : 0.40;
+        // 0.90 is down, up is 1/22 of the way from 0.40 to down
+        double position = val == 1 ? 0.90 : 0.40 + (0.90 - 0.40) / 22;
         if (position != sentFlowerPosition) {
             flowerServo.setPosition(position);
             sentFlowerPosition = position;

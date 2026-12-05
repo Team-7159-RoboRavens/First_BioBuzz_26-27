@@ -20,6 +20,10 @@ public class ShotCalculator {
     public static double[] RPM_TABLE_RPM = {189, 191, 195};
     // Added to every shot. Raise if every shot lands short, lower if every shot goes long
     public static double RPM_OFFSET = 0;
+    // Plus this many RPM at these distances (inches, sorted), a straight line between points and 0 outside them.
+    // 2026-12-04: teleop close and far shots were good but 40-50 in landed a little low, so +2 at 45 in only
+    public static double[] RPM_TRIM_DISTANCE = {38, 45, 52};
+    public static double[] RPM_TRIM = {0, 2, 0};
     public static double MIN_RPM = 120;
     public static double MAX_RPM = 320;
 
@@ -44,8 +48,8 @@ public class ShotCalculator {
     // 5.71 deg was tuned with the old shooter / Limelight offsets, which put the shooter 1.15 in right of where it is
     // (as the Limelight sees it), that aimed another 1.4 deg left at 45 in. 7.1 kept the same teleop aim, but on
     // 2026-11-30 teleop shots at 7.1 landed about 4 in left at 40 in (atan(4 / 40) = 5.7 deg), so 1.4 was tried,
-    // then 0 after the next teleop run
-    public static double AIM_TRIM_DEG = 0;
+    // then 0 after the next teleop run. On 2026-12-04 shots landed a little right, about 2 in at 50 in (atan(2 / 50) = 2.3 deg)
+    public static double AIM_TRIM_DEG = 2.3;
 
     // ---------------- Tuning: shooting while moving ----------------
     // Seconds from deciding to shoot until the ball leaves. The robot's position and speed are predicted this far ahead
@@ -198,7 +202,8 @@ public class ShotCalculator {
         double moveVy = vy + accelY * delay;
         shot.headingRate = (centerDy * moveVx - centerDx * moveVy) / (centerDistance * centerDistance);
 
-        double rpm = tableRPM(distance) + RPM_OFFSET;
+        double offset = rpmOffset(distance);
+        double rpm = tableRPM(distance) + offset;
         // Shooter position once the robot has turned to the plain aim
         double aimCos = Math.cos(aimShooterHeading), aimSin = Math.sin(aimShooterHeading);
         double modelX = releaseX + SHOOTER_FORWARD * aimCos - SHOOTER_LEFT * aimSin;
@@ -208,7 +213,7 @@ public class ShotCalculator {
             // The model's own standing RPM from the table built at init: used as is when not aiming (instead of the
             // tested table, 3-9 RPM above the refit model), and as the model's starting guess when aiming
             double offAngle = Math.toDegrees(Math.atan2(Math.abs(aimX - modelX), Math.abs(aimY - modelY)));
-            rpm = modelTableRPM(distance, offAngle) + RPM_OFFSET;
+            rpm = modelTableRPM(distance, offAngle) + offset;
         }
         if (useModel) {
             // The table is for standing still, so the search widens with speed
@@ -216,14 +221,14 @@ public class ShotCalculator {
                     ? Math.min(ShotClearanceModel.RPM_SEARCH,
                             MODEL_TABLE_RPM_SEARCH + MODEL_TABLE_SEARCH_PER_SPEED * length(releaseVx, releaseVy))
                     : ShotClearanceModel.RPM_SEARCH;
-            double guess = rpm - RPM_OFFSET;
+            double guess = rpm - offset;
             ShotClearanceModel.Result model = ShotClearanceModel.solve(modelX, modelY, releaseVx, releaseVy,
                     guess, aimShooterHeading, red, rpmSearch);
             shot.clearance = model.clearance;
             long now = System.nanoTime();
             if (model.valid) {
                 shot.fromModel = true;
-                rpm = model.rpm + RPM_OFFSET;
+                rpm = model.rpm + offset;
                 shot.heading = model.yaw + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
                 if (holdLastModel) {
                     haveHeldModel = true;
@@ -317,10 +322,33 @@ public class ShotCalculator {
         }
         double[] r = new double[RELEASE_SIZE];
         release(x, y, heading, vx, vy, ax, ay, omega, r);
-        // Undo what solve() adds to the model's answer: RPM_OFFSET on the RPM, AIM_TRIM_DEG on the heading
+        // Undo what solve() adds to the model's answer: the RPM offset and trim, AIM_TRIM_DEG on the heading
         double yaw = r[RELEASE_HEADING] - PEDRO_HEADING_OFFSET - Math.toRadians(AIM_TRIM_DEG);
+        double targetX = 72 + (red ? -HIVE_X_FROM_CENTER : HIVE_X_FROM_CENTER);
+        double targetY = 72 + (r[RELEASE_Y] >= 72 ? 1 : -1) * CELL_Y_FROM_CENTER;
+        double distance = length(targetX - r[SHOOTER_X], targetY - r[SHOOTER_Y]);
         return ShotClearanceModel.check(r[SHOOTER_X], r[SHOOTER_Y], r[BALL_VX], r[BALL_VY],
-                flywheelRPM - RPM_OFFSET, yaw, red);
+                flywheelRPM - rpmOffset(distance), yaw, red);
+    }
+
+    // RPM_OFFSET plus RPM_TRIM at this flat distance, inches
+    public static double rpmOffset(double distance) {
+        double[] d = RPM_TRIM_DISTANCE, t = RPM_TRIM;
+        int n = Math.min(d.length, t.length);
+        double trim = 0;
+        if (n > 0 && distance >= d[0] && distance <= d[n - 1]) {
+            for (int i = 0; i + 1 < n; i++) {
+                if (distance <= d[i + 1]) {
+                    double span = d[i + 1] - d[i];
+                    trim = span > 0 ? t[i] + (t[i + 1] - t[i]) * (distance - d[i]) / span : t[i];
+                    break;
+                }
+            }
+            if (n == 1) {
+                trim = t[0];
+            }
+        }
+        return RPM_OFFSET + trim;
     }
 
     // ---------------- Model RPM table (built at init) ----------------
@@ -372,7 +400,7 @@ public class ShotCalculator {
                         shot = solve(x, y, shot.heading, 0, 0, 0, 0, 0, false, true);
                     }
                     table[a][side][d][0] = shot.valid ? shot.distance : Double.NaN;
-                    table[a][side][d][1] = shot.valid ? shot.rpm - RPM_OFFSET : Double.NaN;
+                    table[a][side][d][1] = shot.valid ? shot.rpm - rpmOffset(shot.distance) : Double.NaN;
                 }
             }
         }
@@ -427,7 +455,8 @@ public class ShotCalculator {
                 String name = f.getName();
                 if (name.equals("MODEL_TABLE_RPM_SEARCH") || name.equals("MODEL_TABLE_SEARCH_PER_SPEED")
                         || name.equals("USE_CLEARANCE_MODEL") || name.equals("MODEL_REUSE_SECONDS")
-                        || name.equals("MODEL_HOLD_SECONDS") || name.equals("MODEL_FADE_SECONDS")) {
+                        || name.equals("MODEL_HOLD_SECONDS") || name.equals("MODEL_FADE_SECONDS")
+                        || name.equals("RPM_TRIM_DISTANCE") || name.equals("RPM_TRIM")) {
                     continue;
                 }
                 try {
@@ -559,7 +588,7 @@ public class ShotCalculator {
 
     // Seconds the ball is in the air for this flat distance when shot at the table RPM, NaN if it can't be worked out
     public static double flightTime(double distance) {
-        double rpm = Math.max(MIN_RPM, Math.min(MAX_RPM, tableRPM(distance) + RPM_OFFSET));
+        double rpm = Math.max(MIN_RPM, Math.min(MAX_RPM, tableRPM(distance) + rpmOffset(distance)));
         double flatSpeed = BALL_SPEED_PER_RPM * rpm * Math.cos(Math.toRadians(LAUNCH_ANGLE_DEG));
         if (distance <= 0 || flatSpeed <= 0) {
             return Double.NaN;

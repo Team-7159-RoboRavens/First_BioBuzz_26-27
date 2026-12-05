@@ -235,16 +235,32 @@ public abstract class calculatePosition {
     public double knownHeading = Double.NaN;
     // With knownHeading set, a frame whose tags say the heading is further off than this is thrown out (flipped solve)
     public static double HEADING_CHECK_DEG = 12;
+    // From the last getPosition(), for the teleop log: tags in the frame, how many weren't HIVE ids (30-45), how many
+    // were dropped because their CELL looked like it was moving, and how many gave a camera height that was off
+    public int lastTagCount = 0, lastOtherIdTags = 0, lastMovingTags = 0, lastBadHeightTags = 0;
+    // The fail code of the last getPosition() ({0} to {3} below), -1 = it gave a position
+    public int lastFailCode = -1;
 
     //returns {x, y, heading} of the robot on the field (meters, meters, radians, heading is the shooter direction).
     //On failure returns a single element array with the fail type:
     //{0} no results list, {1} no tags visible, {2} no visible tag gave a usable position,
     //{3} the tags' heading disagreed with knownHeading
     public double[] getPosition(){
+        double[] position = solvePosition();
+        lastFailCode = position.length < 3 ? (int) position[0] : -1;
+        return position;
+    }
+
+    private double[] solvePosition(){
+        lastTagCount = 0;
+        lastOtherIdTags = 0;
+        lastMovingTags = 0;
+        lastBadHeightTags = 0;
         List<LLResultTypes.FiducialResult> limelightResults = limelight.getFiducialResults();
         if (limelightResults == null){
             return new double[]{0};
         }
+        lastTagCount = limelightResults.size();
         if (limelightResults.isEmpty()) {
             return new double[]{1};
         }
@@ -261,6 +277,7 @@ public abstract class calculatePosition {
         for (LLResultTypes.FiducialResult tag : limelightResults){
             int id = tag.getFiducialId();
             if (!isHiveTag(id)) {
+                lastOtherIdTags++;
                 continue;
             }
             int heightState = getTagHeightState(tag);
@@ -292,6 +309,8 @@ public abstract class calculatePosition {
             sumSin += Math.sin(expectedCoordinate[2]);
             count++;
         }
+        lastMovingTags = countFail1;
+        lastBadHeightTags = countFail2;
         if (telemetry != null) {
             telemetry.addData("caculate Position Fail Count 1: ", countFail1);
             telemetry.addData("caculate Position Fail Count 2: ", countFail2);

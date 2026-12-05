@@ -31,9 +31,9 @@ import java.util.Locale;
 //            make the current facing forward. No dpad driving. Auto shoot mode (the
 //            default): while RT or LT is held it also shoots by itself once a simulated ball fed now goes in with room
 // Gamepad 2: right trigger intake (1.0, 0.5 while g2 RB or g1 RT / LT is held), left trigger reverse (-0.2, -0.5
-//            pressed all the way), bumpers transfer (full power), hold x flower, back = relocalize from the Limelight,
-//            a = switch between auto shoot and normal shoot (g2 bumpers only). In auto shoot,
-//            hold right bumper to stop the automatic feeding (left bumper still reverses),
+//            pressed all the way), right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
+//            hold a = transfer backwards, hold x flower, back = relocalize from the Limelight,
+//            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
 //            right stick all the way up = fixed RPM, all the way down = automatic RPM, ball count: y +1, b = 4,
 //            left stick click = 0.
 //            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
@@ -49,12 +49,15 @@ public class WorkingBotButtonMap extends PinpointBM {
     // Raise it if "aim err" stays on one side while strafing, lower it if the robot turns ahead of the aim. 0 turns it off
     public static double ROTATE_KF = 0.15;
     public static double ROTATE_MAX_POWER = 0.7;
-    // Smallest turn power used outside the tolerance, so it doesn't stall just short of the target
-    public static double ROTATE_MIN_POWER = 0.06;
+    // Smallest turn power used outside the tolerance, so it doesn't stall just short of the target. At a 12.5 V battery,
+    // scaled up as the battery drops. 2026-12-04 teleop: at 0.06 (not scaled) the aim stalled 3-4 deg short for up to
+    // 16 s (0.07-0.08 sent at 9.7-10.5 V, about 0.06 at 12.5 V), so auto shoot never fed. About 0.075 at 12.5 V
+    // turned it slowly, 0.096 turned it
+    public static double ROTATE_MIN_POWER = 0.09;
     public static double ROTATE_TOLERANCE_DEG = 1;
 
     // ---------------- Tuning: transfer and intake ----------------
-    // Transfer power for g2's bumpers and auto shoot feeding (left bumper runs it backwards)
+    // Transfer power for g2's right bumper, a (backwards) and auto shoot feeding
     public static double SHOOT_TRANSFER_POWER = 1.0;
     // Intake power while auto shoot feeds and the intake trigger isn't held (same low power as below)
     public static double SHOOT_INTAKE_POWER = 0.5;
@@ -149,6 +152,11 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: ball count ----------------
     // Count balls leaving from flywheel dips while the transfer feeds (ShotCounter has the thresholds)
     public static boolean COUNT_SHOTS = true;
+    // The counter keeps watching this many seconds after the transfer stops. Auto shoot stops feeding in the same loop
+    // the ball's RPM dip starts (the shot isn't ready any more), and the counter used to stop watching right there:
+    // 2026-12-04 it counted 0 of ~50 auto shoot balls
+    public static double COUNT_AFTER_FEED_SECONDS = 0.4;
+    private double lastFeedTime = Double.NEGATIVE_INFINITY;
 
     private static final double TRIGGER_PRESSED = 0.3;
     private static final double MM_PER_INCH = 25.4;
@@ -219,7 +227,7 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // Shooter modes, kept until the other button is pressed
     private boolean automaticRPM = true;
-    // True = RT / LT shoot by themselves when ready, false = only g2's bumpers feed. g2 a switches
+    // True = RT / LT shoot by themselves when ready, false = only g2 right bumper feeds. g2 right stick click switches
     private boolean autoShootMode = true;
     // g2 left stick click last loop, for the ball count 0 press
     private boolean emptyButtonLast = false;
@@ -236,6 +244,14 @@ public class WorkingBotButtonMap extends PinpointBM {
     private KalmanPositionFilter.FieldPosition lastPosition = null;
     private boolean limelightSolved = false;
     private Pose lastLimelightPose = null;
+    // Limelight since the last log row (takeLimelightRow): results that came (with or without tags), frames with tags
+    // that were solved, poses the filter used (or reset to), the most tags in one frame, and why the last solved frame
+    // wasn't used. The log could only tell "no pose" before, not whether there was no frame, no tag or a check said no
+    private int rowResults, rowFrames, rowUsed, rowMaxTags;
+    private String rowWhy = "";
+    // getStatus() at init (pipeline, type, fps), empty until it answers
+    private String limelightStatus = "";
+    private long lastStatusNanos = 0;
     private double lastHeadingError = 0;
 
     // Reused every loop so getPowers() / getState() don't make new objects
@@ -403,6 +419,18 @@ public class WorkingBotButtonMap extends PinpointBM {
             initFramesInWindow = 0;
             initRateWindowNanos = now;
         }
+        // Its own status once a second until it answers: a pipeline that isn't AprilTag ("fiducial") sees no tags
+        if (limelightStatus.isEmpty() && limelight.isConnected() && now - lastStatusNanos >= 1_000_000_000L) {
+            lastStatusNanos = now;
+            String status = limelight.readStatus();
+            if (status != null) {
+                limelightStatus = status;
+            }
+        }
+        if (!limelightStatus.isEmpty()) {
+            boolean aprilTag = limelightStatus.contains("fiducial");
+            telemetry.addData(aprilTag ? "Limelight status" : "LIMELIGHT PIPELINE IS NOT APRILTAG", limelightStatus);
+        }
         double sinceFrame = (now - lastLimelightFrameNanos) / 1e9;
         if (!limelight.isConnected()) {
             telemetry.addData("LIMELIGHT", "NOT ANSWERING, check the config address / USB port (%s)", limelightInfo);
@@ -541,7 +569,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
         // Tests don't use auto shoot, so they don't show a shoot mode
         String shootMode = !isAutoShootAllowed() ? ""
-                : !autoShootMode ? ", shoot normal" : g2.right_bumper ? ", shoot auto (HELD by g2)" : ", shoot auto";
+                : !autoShootMode ? ", shoot normal" : g2.left_bumper ? ", shoot auto (HELD by g2)" : ", shoot auto";
         telemetry.addData("Modes", "rpm %s%s%s", getRPMModeName(), shootMode,
                 relocalizing ? ", RELOCALIZING" : "");
         if (debugTelemetry) {
@@ -640,7 +668,8 @@ public class WorkingBotButtonMap extends PinpointBM {
         double ccw = error * ROTATE_KP + (targetRate - turnRate) * ROTATE_KD;
         if (Math.signum(ccw) == Math.signum(error)) {
             // Still pushing toward the target, keep at least the min power so it doesn't stall
-            ccw = Math.signum(error) * Math.max(ROTATE_MIN_POWER, Math.abs(ccw));
+            double minPower = ROTATE_MIN_POWER * Math.min(1.6, robot.getShooterVoltageScale());
+            ccw = Math.signum(error) * Math.max(minPower, Math.abs(ccw));
         }
         // Pushing the other way means it comes in too fast, that brakes it
         ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw + feedforward));
@@ -847,6 +876,11 @@ public class WorkingBotButtonMap extends PinpointBM {
                 limelightPose = limelightPosition.getPedroPose();
                 limelightSolved = true;
                 lastLimelightPose = limelightPose;
+                rowFrames++;
+                rowMaxTags = Math.max(rowMaxTags, limelightPosition.lastTagCount);
+                if (limelightPose == null) {
+                    rowWhy = positionFailReason();
+                }
                 // Frames from far away, from one tag, or taken while moving or turning count for less
                 positionVariance = KalmanPositionFilter.limelightPositionVariance(limelightPosition.lastTagDistanceInches,
                         limelightPosition.lastSingleTag, Math.hypot(velX, velY));
@@ -857,8 +891,9 @@ public class WorkingBotButtonMap extends PinpointBM {
                     headingVariance = 1e6;
                 }
                 updateTilt();
-                if (tilted) {
+                if (tilted && limelightPose != null) {
                     limelightPose = null;
+                    rowWhy = String.format(java.util.Locale.US, "tilt %.1f deg", tiltDeg);
                 }
             }
         }
@@ -872,6 +907,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
 
         if (relocalizing && limelightPose != null) {
+            rowUsed++;
             addRelocalizeSample(limelightPose);
             // The old estimate is not trusted while relocalizing, the Limelight samples replace it
             limelightPose = null;
@@ -879,6 +915,17 @@ public class WorkingBotButtonMap extends PinpointBM {
         KalmanPositionFilter.FieldPosition position = positionFilter.update(
                 pinpointX, pinpointY, pinpointHeading, limelightPose, latency, positionVariance, headingVariance,
                 deltaTimeSeconds);
+        if (limelightPose != null) {
+            int result = positionFilter.getLastLimelightResult();
+            if (result == KalmanPositionFilter.LIMELIGHT_USED || result == KalmanPositionFilter.LIMELIGHT_RESET) {
+                rowUsed++;
+            } else if (result == KalmanPositionFilter.LIMELIGHT_REJECTED) {
+                rowWhy = "outlier";
+            }
+        }
+        if (limelight != null) {
+            rowResults += limelight.takeNewResults();
+        }
         if (!relocalizing && relocalizeCount > 0) {
             // A relocalize just finished, use the moved estimate this loop
             relocalizeCount = 0;
@@ -887,6 +934,22 @@ public class WorkingBotButtonMap extends PinpointBM {
         updateVelocity(position.headingRadians, deltaTimeSeconds);
         maxFilterMs = Math.max(maxFilterMs, (System.nanoTime() - slipDoneNanos) / 1e6);
         return position;
+    }
+
+    // Why calculatePosition gave no pose for the frame it just solved, for the log
+    private String positionFailReason() {
+        calculatePosition c = limelightPosition;
+        switch (c.lastFailCode) {
+            case 0: return "no tag list";
+            case 1: return "no tags";
+            case 2:
+                if (c.lastOtherIdTags >= c.lastTagCount) return "not HIVE ids";
+                if (c.lastBadHeightTags > 0) return "camera height off";
+                if (c.lastMovingTags > 0) return "CELL moving";
+                return "no usable tag";
+            case 3: return "heading check";
+            default: return "no pose";
+        }
     }
 
     // Collects how far the Limelight says the estimate is off, then moves the estimate by the average
@@ -1027,6 +1090,22 @@ public class WorkingBotButtonMap extends PinpointBM {
     public double getPinpointYMm() { return pinpointY; }
     public double getPinpointHeading() { return pinpointHeading; }
     public double getPositionSigma() { return positionFilter.getPositionSigma(); }
+    // For the teleop log row: {results, frames with tags solved, poses used, most tags in a frame}, why the last solved
+    // frame wasn't used ("" = none was turned down), then starts over
+    public String takeLimelightRow(int[] out) {
+        out[0] = rowResults;
+        out[1] = rowFrames;
+        out[2] = rowUsed;
+        out[3] = rowMaxTags;
+        String why = rowWhy;
+        rowResults = rowFrames = rowUsed = rowMaxTags = 0;
+        rowWhy = "";
+        return why;
+    }
+    public boolean isLimelightConnected() { return limelight != null && limelight.isConnected(); }
+    public int getLimelightPipeline() { return limelight != null ? limelight.getResultPipeline() : -1; }
+    public String getLimelightStatus() { return limelightStatus; }
+
     // KalmanPositionFilter.LIMELIGHT_NONE, _USED, _REJECTED or _RESET for this loop's pose
     public int getLimelightResult() { return positionFilter.getLastLimelightResult(); }
     // Shot heading minus robot heading, radians
@@ -1037,6 +1116,8 @@ public class WorkingBotButtonMap extends PinpointBM {
     // True once on the strafe line and going back and forth
     public boolean isStrafing() { return strafeStage == StrafeStage.STRAFE; }
     public int getShotsCounted() { return lastShots; }
+    // ShotCounter dips that didn't count since the last call: {slow sags, under CONFIRM_AMPS, highest amps in those}
+    public void takeShotCounterRejects(double[] out) { shotCounter.takeRejected(out); }
 
     // Shown on the Modes line
     protected String getRPMModeName() {
@@ -1064,7 +1145,10 @@ public class WorkingBotButtonMap extends PinpointBM {
         int ballsShot = 0;
         if (COUNT_SHOTS) {
             // Only while the transfer feeds forward, atSpeed false also keeps the next dip from counting
-            boolean feeding = transferPower > 0 && !robot.isShooterRamping();
+            if (transferPower > 0) {
+                lastFeedTime = now;
+            }
+            boolean feeding = now - lastFeedTime <= COUNT_AFTER_FEED_SECONDS && !robot.isShooterRamping();
             shotCounter.update(robot.getShootRPM(), targetRPM, now, feeding);
             int shots = shotCounter.getShots();
             ballsShot = shots - lastShots;
@@ -1098,9 +1182,9 @@ public class WorkingBotButtonMap extends PinpointBM {
         vals[0] = getShooterRPM();
 
         // In auto shoot mode RT / LT shoot once ready (transfer plus intake to push the balls through), unless g2
-        // holds right bumper. The tests shoot with isShootHeld()
+        // holds left bumper. The tests shoot with isShootHeld()
         boolean autoMode = autoShootMode && isAutoShootAllowed();
-        autoFeeding = autoMode && !g2.right_bumper && isAutoShootReady(vals[0]);
+        autoFeeding = autoMode && !g2.left_bumper && isAutoShootReady(vals[0]);
         boolean shooting = isShootHeld() || autoFeeding;
         if (debugTelemetry && Double.isFinite(shootCheck.simGap)) {
             telemetry.addData("Auto shoot", "ball now %.1f in, needs %.1f (best %.1f), rpm at release %.0f%s",
@@ -1112,10 +1196,11 @@ public class WorkingBotButtonMap extends PinpointBM {
             telemetry.addData("Auto shoot", "NO SHOT from here (model gap %.1f in), move", shot.clearance);
         }
 
-        // g2's bumpers win over shooting. In auto shoot mode g2 right bumper stops the feeding instead
-        if (g2.left_bumper) {
+        // g2: a = transfer back, then left bumper = hold (no shooting), then right bumper = shoot
+        if (g2.a && !transferBackBlocked) {
             vals[2] = -SHOOT_TRANSFER_POWER;
-        } else if (g2.right_bumper && autoMode) {
+            shooting = false;
+        } else if (g2.left_bumper) {
             shooting = false;
         } else if (g2.right_bumper) {
             vals[2] = SHOOT_TRANSFER_POWER;
@@ -1174,6 +1259,10 @@ public class WorkingBotButtonMap extends PinpointBM {
     private boolean g2PlusOne, g2Full, g2Empty;
     // x ended a tag: the flower stays up until x is let go
     private boolean flowerBlocked = false;
+    // Same for a and the transfer back
+    private boolean transferBackBlocked = false;
+    // g2 right stick click last loop, for the shoot mode switch
+    private boolean modeButtonLast = false;
     private int pendingDirection = 0;
     private double pendingSince = 0;
     private int tagCount = 0;
@@ -1217,14 +1306,13 @@ public class WorkingBotButtonMap extends PinpointBM {
                 pendingDirection = 0;
                 if (i == 4) {
                     flowerBlocked = true;
+                } else if (i == 7) {
+                    transferBackBlocked = true;
                 }
             } else if (i == 5) {
                 g2PlusOne = true;
             } else if (i == 6) {
                 g2Full = true;
-            } else if (i == 7) {
-                // a switches between auto shoot and normal shoot
-                autoShootMode = !autoShootMode;
             }
         }
         if (pendingDirection != 0 && now - pendingSince > TAG_TIMEOUT) {
@@ -1235,6 +1323,14 @@ public class WorkingBotButtonMap extends PinpointBM {
         if (!g2.x) {
             flowerBlocked = false;
         }
+        if (!g2.a) {
+            transferBackBlocked = false;
+        }
+        // Right stick click switches between auto shoot and normal shoot
+        if (g2.right_stick_button && !modeButtonLast) {
+            autoShootMode = !autoShootMode;
+        }
+        modeButtonLast = g2.right_stick_button;
         // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake)
         if (!inStickDown && g2.left_stick_x < -IN_STICK) {
             inStickDown = true;

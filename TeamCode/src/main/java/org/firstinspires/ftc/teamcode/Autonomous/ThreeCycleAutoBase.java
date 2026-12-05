@@ -58,6 +58,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         // BackSide autos only
         WAIT_FOR_TIP,
         BACK_TO_PICKUP,
+        // Back at the first shoot pose but its CELL tipped: around the HIVE to pre-shoot pose 2 for volley 2
+        TIPPED_TO_SHOOT2,
 
         MOVE
     }
@@ -74,6 +76,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Later volleys feed once the RPM is within RPM_TOLERANCE (volley 3 can use a different RPM than volley 2),
     // or after this many seconds
     protected static final double MAX_RPM_WAIT = 1.0;
+    // false = later volleys feed right away, the flywheel is already primed to their set RPM on the drive there
+    protected static final boolean WAIT_FOR_RPM_LATER_VOLLEYS = false;
+    // Keep feeding from volley 2 through the flower pickup into volley 3, no stop in between
+    protected static final boolean FEED_THROUGH_2_TO_3 = true;
     // How long each volley feeds
     protected static final double FEED_TIME_1 = 4.4;
     protected static final double FEED_TIME_2 = 3.8;
@@ -83,23 +89,24 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // A volley ends early once this many balls are counted from flywheel RPM dips (Shooter/ShotCounter)
     protected static final int BALLS_PER_VOLLEY = 4;
-    // When the feed time runs out first, strafe side to side to shake loose a stuck ball
+    // When the feed time runs out first, move left and back once to shake loose a stuck ball, then wait for it
     protected static final boolean JIGGLE_ENABLED = true;
     // After a volley where the tip matters (waitForTipAfter), wait this long at most for our CELL to start tipping
-    protected static final double TIP_WAIT_TIME = 0.6;
-    // Longest jiggle, it also stops as soon as another ball is counted
-    protected static final double JIGGLE_TIME = 1.0;
-    // First move is this far to the robot's right, then it goes twice this to the other side each move
-    protected static final double JIGGLE_DISTANCE = 1.5;
+    protected static final double TIP_WAIT_TIME = 1.1;
+    // Moves this far to the robot's left, then the same back to the right, no back and forth
+    protected static final double JIGGLE_DISTANCE = 3;
     // Max seconds per jiggle move
-    protected static final double JIGGLE_MOVE_TIMEOUT = 0.35;
+    protected static final double JIGGLE_MOVE_TIMEOUT = 0.6;
+    // Then feeds this long at most, the volley ends as soon as another ball is counted
+    protected static final double JIGGLE_WAIT_TIME = 1.0;
 
     // ---------------- Limelight relocalize before each volley ----------------
     // At each shoot pose the robot reads its pose from the HIVE tags before feeding. With the tags in view the
     // follower pose is corrected, then the robot turns where it stands to the corrected aim heading and the RPM moves
     // with the distance change. It doesn't drive back onto the planned pose (shoot pose 2 is against the wall).
     // No tags in view = shoots as before after a short look. relocalizeBefore() turns it off per volley
-    protected static final boolean RELOCALIZE_BEFORE_SHOT = true;
+    // Off: it waited up to 1 s before each volley and moved the set RPM with the aim math
+    protected static final boolean RELOCALIZE_BEFORE_SHOT = false;
     // Frames averaged for one correction
     protected static final int RELOCALIZE_SAMPLES = 3;
     // Gives up after this many frames without a pose and none with one (tags not in view), or after this long
@@ -125,7 +132,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // ---------------- Teleop's auto shoot check ----------------
     // Feeds only while teleop's check (Shooter/AutoShootCheck) says a ball fed now goes in, also between balls.
     // false = the old timing: feed once at speed, then the whole feed time
-    protected static final boolean USE_SHOOT_CHECK = true;
+    // Off: the auto uses its set RPMs and headings only, the check paused before and between balls
+    protected static final boolean USE_SHOOT_CHECK = false;
     // After the old timing would feed, waits at most this long for the check, then feeds the rest of the volley
     // without it (the check may never pass at a hand tuned pose). Also the longest pause between balls
     protected static final double SHOOT_CHECK_MAX_WAIT = 0.5;
@@ -134,7 +142,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double ACCELERATION_SMOOTHING_TIME = 0.09;
 
     // Flywheel RPM for the preload volley, the RPM for volleys 2 and 3 is set per alliance (getShot2RPM / getShot3RPM)
-    protected static final double FIRST_SHOT_RPM = 192;
+    // 192 went in a little above center (2026-12-04)
+    protected static final double FIRST_SHOT_RPM = 191;
 
     // Wait this long before trusting follower.isBusy() after starting a path
     protected static final double MIN_PATH_TIME = 0.1;
@@ -147,8 +156,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double SHOOT2_TO_PARK_TIMEOUT = 6.0;
     protected static final double RETURN_TO_SHOOT1_TIMEOUT = 5.0;
     protected static final double BACK_TO_PICKUP_TIMEOUT = 3.0;
+    protected static final double TIPPED_TO_SHOOT2_TIMEOUT = 8.0;
     protected static final double EXTRA_APPROACH_TIMEOUT = 5.0;
     protected static final double EXTRA_INTAKE_TIMEOUT = 2.0;
+    // Extra flower approach pose is this far straight behind the intake end pose, so the robot finishes turning
+    // away from the wall and then drives forward into the flower
+    protected static final double EXTRA_APPROACH_DISTANCE = 12;
 
     // Skip to park after this many seconds
     protected static final double PARK_DEADLINE = 27.3;
@@ -187,6 +200,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private double jiggleMoveTime;
     private int jiggleShots;
     private int jiggleMove;
+    private double jiggleWaitStart;
     private Pose jiggleCenter;
     // When the wait for the HIVE to tip started, -1 while not waiting
     private double tipWaitStart = -1;
@@ -224,6 +238,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected Pose here;
     // Extra flower already picked up
     protected boolean extraDone = false;
+    // Volley 2 just ended and the feed keeps going into volley 3
+    private boolean feedingThrough = false;
 
     // Numbers for each finished path, shown on telemetry
     private final List<String> pathReports = new ArrayList<>();
@@ -246,6 +262,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected abstract Pose getExtraIntakeEndPose();
     // Park from the extra flower curves through this so the robot can turn away from the wall
     protected abstract Pose getExtraParkControl();
+    // Around the HIVE on the park wall side from the first shoot pose to pre-shoot pose 2, when its CELL tipped
+    protected abstract Pose getTippedControl1();
+    protected abstract Pose getTippedControl2();
     // RPM for volley 2 (at pre-shoot pose 2) and volley 3 (at shoot pose 2)
     protected abstract double getShot2RPM();
     protected abstract double getShot3RPM();
@@ -266,6 +285,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // Go back and shoot at the first shoot pose when its CELL is still up after the garden pickup
     protected boolean returnIfNotTipped() { return true; }
+
+    // Back at the first shoot pose and its CELL tipped: go around to the other side (false = wait for it to be up)
+    protected boolean goAroundIfTipped() { return returnIfNotTipped(); }
 
     // Safe autos don't need it
     protected boolean usesLimelight() { return true; }
@@ -362,6 +384,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         return faceTravel(path, start, end);
     }
 
+    protected Path buildTippedShoot2Path() {
+        Pose start = fromActual(getFirstShotPose());
+        Pose end = getPreShootPose2();
+        return faceTravel(curve(start, getTippedControl1(), getTippedControl2(), end), start, end);
+    }
+
     // Mecanum is fastest driving straight forward or back, so turn to the travel direction, drive, then turn to the
     // end heading. Front or back leads, whichever needs less turning at the two ends
     protected Path faceTravel(Path path, Pose start, Pose end) {
@@ -390,6 +418,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Radians of turning from one heading to the other the short way
     private static double turnSize(double from, double to) {
         return Math.abs(Math.IEEEremainder(to - from, 2 * Math.PI));
+    }
+
+    // Pose this far straight behind the given pose, same heading
+    protected static Pose behind(Pose pose, double distance) {
+        return new Pose(pose.x() - Math.cos(pose.heading()) * distance,
+                pose.y() - Math.sin(pose.heading()) * distance, pose.heading());
     }
 
     protected static boolean samePlace(Pose a, Pose b) {
@@ -661,7 +695,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             } else {
                 // Flywheel is usually already at speed for the later volleys, this only waits if it isn't
                 mechanisms.spinUpFlywheel(volleyRPM(pathState));
-                ready = updateAtSpeed(volleyRPM(pathState), opModeTimer.seconds()) >= 0 || t >= MAX_RPM_WAIT;
+                ready = !WAIT_FOR_RPM_LATER_VOLLEYS
+                        || updateAtSpeed(volleyRPM(pathState), opModeTimer.seconds()) >= 0 || t >= MAX_RPM_WAIT;
             }
             // Not placed yet, or a CELL that is down or moving
             if (!placed || (waitForUpBefore(pathState) && !hiveUpHere())) {
@@ -754,7 +789,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         if (fedTime < feedTime) {
             return false;
         }
-        if (!JIGGLE_ENABLED) {
+        // Volley 2 doesn't jiggle when it feeds through, the drive to shoot pose 2 shakes the balls anyway
+        if (!JIGGLE_ENABLED || feedsThrough()) {
             return endVolley("feed time up with " + shots + " balls counted");
         }
         if (jiggleStartTime < 0) {
@@ -770,12 +806,20 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         if (shots > jiggleShots) {
             return endVolley("ball counted while jiggling, " + shots + " total");
         }
-        if (t >= jiggleStartTime + JIGGLE_TIME) {
-            return endVolley("jiggle time up with " + shots + " balls counted");
+        if (jiggleMove < 2) {
+            // Move 0 is left, move 1 back right to where it shot from, then the wait
+            if ((t - jiggleMoveTime > MIN_PATH_TIME && !follower.isBusy()) || t - jiggleMoveTime > JIGGLE_MOVE_TIMEOUT) {
+                jiggleMove++;
+                if (jiggleMove < 2) {
+                    startJiggleMove(t);
+                } else {
+                    jiggleWaitStart = t;
+                }
+            }
+            return false;
         }
-        if ((t - jiggleMoveTime > MIN_PATH_TIME && !follower.isBusy()) || t - jiggleMoveTime > JIGGLE_MOVE_TIMEOUT) {
-            jiggleMove++;
-            startJiggleMove(t);
+        if (t >= jiggleWaitStart + JIGGLE_WAIT_TIME) {
+            return endVolley("jiggle wait up with " + shots + " balls counted");
         }
         return false;
     }
@@ -855,12 +899,23 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s done after %.2fs: %s",
                 pathState, pathTimer.seconds() - feedStartTime, why));
         primeFlywheel();
-        mechanisms.intakeKeepFlywheel();
+        if (feedsThrough()) {
+            // Transfer stays on and the intake goes to full for the flower pickup
+            feedingThrough = true;
+            mechanisms.intakeAndShoot();
+        } else {
+            mechanisms.intakeKeepFlywheel();
+        }
         if (hive == null || !waitForTipAfter(pathState)) {
             return true;
         }
         tipWaitStart = pathTimer.seconds();
         return false;
+    }
+
+    // Volley 2 of the three cycle keeps feeding into volley 3
+    private boolean feedsThrough() {
+        return FEED_THROUGH_2_TO_3 && pathState == PathState.SHOOT_PRELOAD2;
     }
 
     // Stands still until our CELL here reads moving or down, or TIP_WAIT_TIME runs out
@@ -877,9 +932,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         return true;
     }
 
-    // Moves 1.5 in to the robot's right, then 1.5 in to the left of the center, then right again, and so on
+    // Move 0 goes JIGGLE_DISTANCE to the robot's left, move 1 back to where it shot from
     private void startJiggleMove(double t) {
-        double offset = jiggleMove % 2 == 0 ? JIGGLE_DISTANCE : -JIGGLE_DISTANCE;
+        double offset = jiggleMove == 0 ? -JIGGLE_DISTANCE : 0;
         double heading = jiggleCenter.heading();
         // Robot right is the heading turned 90 deg clockwise
         Pose target = new Pose(
@@ -983,10 +1038,15 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case PRE_SHOOT_POS2_SHOOT_POS2:
-                mechanisms.intakeKeepFlywheel();
+                if (feedingThrough) {
+                    mechanisms.intakeAndShoot();
+                } else {
+                    mechanisms.intakeKeepFlywheel();
+                }
                 if (runPathTo(() -> lineTo(getPreShootPose2(), getShootPose2()), getShootPose2(),
                         PRE_SHOOT2_TO_SHOOT2_TIMEOUT)) {
                     // Start feeding the moment the robot gets to shoot pose 2
+                    feedingThrough = false;
                     setPathState(PathState.SHOOT_PRELOAD3);
                 }
                 break;
@@ -1016,8 +1076,28 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case SHOOT_RETURN:
+                if (feedStartTime < 0 && tipWaitStart < 0 && hasTippedHere()) {
+                    Log.i("ThreeCycleAutoBase", "first shoot CELL tipped after all, going around to pre-shoot pose 2");
+                    setPathState(PathState.TIPPED_TO_SHOOT2);
+                    break;
+                }
                 if (runShoot(FEED_TIME_RETURN)) {
                     setPathState(afterReturnShot());
+                }
+                break;
+
+            case TIPPED_TO_SHOOT2:
+                // Same as INTAKE_POS_SHOOT_POS2, only the path is different
+                if (pathTimer.seconds() > 0.5) {
+                    mechanisms.stopIntake();
+                }
+                primeFlywheel();
+                if (pathTimer.seconds() > 2.5) {
+                    mechanisms.lowerFlower();
+                }
+                if (runPathTo(this::buildTippedShoot2Path, getPreShootPose2(), TIPPED_TO_SHOOT2_TIMEOUT)) {
+                    mechanisms.lowerFlower();
+                    setPathState(PathState.SHOOT_PRELOAD2);
                 }
                 break;
 
@@ -1065,6 +1145,29 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             default:
                 handleExtraState();
                 break;
+        }
+    }
+
+    // Our CELL here reads down or moving, only for autos that go around then
+    private boolean hasTippedHere() {
+        if (hive == null || !goAroundIfTipped()) {
+            return false;
+        }
+        int state = hive.getState(follower.pose().y());
+        return state == HiveTracker.DOWN || state == HiveTracker.MOVING;
+    }
+
+    // Robot stands aimed at our CELL here, so not seeing its tags means it is down
+    private boolean aimedAtCell() {
+        switch (pathState) {
+            case SHOOT_PRELOAD1:
+            case SHOOT_PRELOAD2:
+            case SHOOT_PRELOAD3:
+            case SHOOT_RETURN:
+            case WAIT_FOR_TIP:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -1162,6 +1265,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         pathReports.clear();
         here = getStartPose();
         extraDone = false;
+        feedingThrough = false;
         setPathState(getFirstState());
     }
 
@@ -1173,6 +1277,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             updateVelocity();
         }
         if (hive != null) {
+            hive.setWatchedCell(aimedAtCell() ? follower.pose().y() : Double.NaN);
             hive.update();
         }
         statePathUpdate();
@@ -1230,11 +1335,16 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         for (int i = 0; i < 3; i++) {
             heading = ShotCalculator.solve(x, y, heading, 0, 0, 0, 0, 0, red).heading;
         }
+        // Without teleop's AIM_TRIM_DEG: volley 1 went in centered at the model's own aim (2026-12-04), the trim is for
+        // teleop's shots
+        heading -= Math.toRadians(ShotCalculator.AIM_TRIM_DEG);
         return new Pose(x, y, Math.IEEEremainder(heading, 2 * Math.PI));
     }
 
     // Standing still RPM for a shot from this pose, from the teleop RPM math
     protected static double aimedRPM(Pose pose, boolean red) {
-        return ShotCalculator.solve(pose.x(), pose.y(), pose.heading(), 0, 0, 0, 0, 0, red).rpm;
+        // Without teleop's RPM_TRIM (its 40-50 in shots were low); volley 1 at 44 in was right at the model's RPM
+        ShotCalculator.Shot shot = ShotCalculator.solve(pose.x(), pose.y(), pose.heading(), 0, 0, 0, 0, 0, red);
+        return shot.rpm - (ShotCalculator.rpmOffset(shot.distance) - ShotCalculator.RPM_OFFSET);
     }
 }

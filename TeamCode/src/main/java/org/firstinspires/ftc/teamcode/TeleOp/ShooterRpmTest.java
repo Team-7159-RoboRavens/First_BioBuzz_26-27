@@ -28,7 +28,6 @@ public class ShooterRpmTest extends LinearOpMode {
         waitForStart();
 
         while (opModeIsActive()) {
-            // Add on press, not hold
             if (gamepad1.dpad_up && !lastUp) targetRpm += 1000;
             if (gamepad1.dpad_right && !lastRight) targetRpm += 100;
             if (gamepad1.y && !lastY) targetRpm += 10;

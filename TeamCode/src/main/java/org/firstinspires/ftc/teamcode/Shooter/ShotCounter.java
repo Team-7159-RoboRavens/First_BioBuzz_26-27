@@ -42,6 +42,10 @@ public class ShotCounter {
     private double lastNearTime = Double.NEGATIVE_INFINITY;
     private double smoothTarget = Double.NaN;
     private double lastTime = Double.NaN;
+    // Dips that didn't count, for the teleop log: RPM sagged slowly (not near the target within MAX_DROP_TIME), or the
+    // current never reached CONFIRM_AMPS. maxDipAmps is the highest current read in a dip that didn't count
+    private int slowSags = 0, lowAmpDips = 0;
+    private double maxDipAmps = 0;
 
     public ShotCounter() {
         this(null);
@@ -90,6 +94,8 @@ public class ShotCounter {
             } else if (time - dipStart > CONFIRM_TIME) {
                 // Just noise
                 dipStart = -1;
+                lowAmpDips++;
+                maxDipAmps = Math.max(maxDipAmps, lastAmps);
             }
             return;
         }
@@ -103,6 +109,7 @@ public class ShotCounter {
             armed = false;
             if (time - lastNearTime > MAX_DROP_TIME) {
                 // Sagged slowly, not a ball
+                slowSags++;
                 return;
             }
             dipStart = time;
@@ -124,6 +131,15 @@ public class ShotCounter {
 
     public int getShots() {
         return shots;
+    }
+
+    // {slow sags, dips under CONFIRM_AMPS, highest amps in those} since the last call, then starts over
+    public void takeRejected(double[] out) {
+        out[0] = slowSags;
+        out[1] = lowAmpDips;
+        out[2] = maxDipAmps;
+        slowSags = lowAmpDips = 0;
+        maxDipAmps = 0;
     }
 
     // Last flywheel current read during a dip, amps
