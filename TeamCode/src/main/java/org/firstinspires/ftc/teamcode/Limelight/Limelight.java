@@ -2,6 +2,7 @@ package org.firstinspires.ftc.teamcode.Limelight;
 
 import com.qualcomm.hardware.limelightvision.LLResult;
 import com.qualcomm.hardware.limelightvision.LLResultTypes;
+import com.qualcomm.hardware.limelightvision.LLStatus;
 import com.qualcomm.hardware.limelightvision.Limelight3A;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 
@@ -27,6 +28,9 @@ public class Limelight {
     public LLResult latestResult;
     // Limelight timestamp of the last frame isNewFrame() said yes to
     private double lastFrameTimestamp = Double.NaN;
+    // Limelight timestamp of the last result seen by update(), with or without tags, and how many new ones came
+    private double lastResultTimestamp = Double.NaN;
+    private int newResults = 0;
     private List<LLResultTypes.FiducialResult> fiducialResults = new ArrayList<>();
     private List<LLResultTypes.ColorResult> colorResults = new ArrayList<>();
 
@@ -62,6 +66,10 @@ public class Limelight {
     }
     public void update() {
         latestResult = limelight.getLatestResult();
+        if (latestResult != null && latestResult.getTimestamp() != lastResultTimestamp) {
+            lastResultTimestamp = latestResult.getTimestamp();
+            newResults++;
+        }
         if (latestResult != null && latestResult.isValid()) {
             fiducialResults = latestResult.getFiducialResults();
             colorResults = latestResult.getColorResults();
@@ -83,6 +91,43 @@ public class Limelight {
         }
         lastFrameTimestamp = timestamp;
         return true;
+    }
+
+    // New results (with or without tags) since the last call. 0 while it answers = the camera isn't making frames
+    public int takeNewResults() {
+        int n = newResults;
+        newResults = 0;
+        return n;
+    }
+
+    // Pipeline index of the latest result, -1 without one
+    public int getResultPipeline() {
+        return latestResult != null ? latestResult.getPipelineIndex() : -1;
+    }
+
+    // Asks the Limelight for its status (a web request, a few ms, so not in the loop): pipeline, type, fps, temperature.
+    // Null if it doesn't answer
+    public String readStatus() {
+        try {
+            LLStatus status = limelight.getStatus();
+            if (status == null) {
+                return null;
+            }
+            return String.format(java.util.Locale.US, "pipeline %d %s, %.0f fps, %.0f C",
+                    status.getPipelineIndex(), status.getPipelineType(), status.getFps(), status.getTemp());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // True if the SDK got an answer from the Limelight recently (it can be connected and still see no tags)
+    public boolean isConnected() {
+        return limelight.isConnected();
+    }
+
+    // The SDK's description of the connection, with the address from the robot config
+    public String getConnectionInfo() {
+        return limelight.getConnectionInfo();
     }
 
     // Seconds from when the frame was taken until now

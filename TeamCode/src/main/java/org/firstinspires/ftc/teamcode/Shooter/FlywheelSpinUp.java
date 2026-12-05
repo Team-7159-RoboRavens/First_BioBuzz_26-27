@@ -26,6 +26,10 @@ public class FlywheelSpinUp {
     // Each command is its own hub write, so RPM / ramp power changes smaller than these are skipped
     public static double RESEND_RPM = 0.5;
     public static double RESEND_POWER = 0.01;
+    // The last command is sent again after this many seconds even if it didn't change. 2026-12-04: a brownout at the
+    // start of the strafe tests (6 V) made the hub drop the ramp's full power, and since it stayed 1.0 it was never sent
+    // again, so the flywheel coasted to 0 for the whole test. 0 = never
+    public static double RESEND_SECONDS = 0.5;
 
     // ---------------- Tuning: battery voltage compensation ----------------
     // A low battery gives the motor less push for the same power, so F and the ramp's hold power are scaled by
@@ -46,6 +50,7 @@ public class FlywheelSpinUp {
     // Last value sent, so the same hub command is not sent every loop
     private double lastPower = Double.NaN;
     private double lastVelocity = Double.NaN;
+    private long lastSendNanos = 0;
     // PIDF the hub was tuned with, null to only compensate the ramp
     private final PIDFCoefficients basePidf;
     private double voltage = Double.NaN;
@@ -96,9 +101,26 @@ public class FlywheelSpinUp {
         return ramping;
     }
 
+    // Something else ran the motor (CustomFlywheel), so the next call sets the mode again
+    public void forgetMode() {
+        currentMode = null;
+        ramping = false;
+        targetRPM = 0;
+        resend();
+    }
+
+    // Next setTargetRPM sends its power / velocity even if it didn't change
+    public void resend() {
+        lastPower = Double.NaN;
+        lastVelocity = Double.NaN;
+    }
+
     // Call every loop with the wanted RPM
     public void setTargetRPM(double rpm) {
         double current = getRPM();
+        if (RESEND_SECONDS > 0 && System.nanoTime() - lastSendNanos > RESEND_SECONDS * 1e9) {
+            resend();
+        }
         if (rpm <= 0) {
             ramping = false;
         } else if ((targetRPM <= 0 || rpm - targetRPM > RESTART_RAMP_RPM) && current < rpm * SWITCH_FRACTION) {
@@ -126,6 +148,7 @@ public class FlywheelSpinUp {
             if (Double.isNaN(lastPower) || Math.abs(power - lastPower) >= RESEND_POWER) {
                 motor.setPower(power);
                 lastPower = power;
+                lastSendNanos = System.nanoTime();
             }
         } else {
             setVelocityMode(targetRPM);
@@ -138,9 +161,10 @@ public class FlywheelSpinUp {
         // Teleop's automatic RPM moves a little every loop, smaller changes than RESEND_RPM aren't sent. 0 always sends
         boolean changed = Double.isNaN(lastVelocity) || ticksPerSecond == 0
                 || Math.abs(ticksPerSecond - lastVelocity) >= RESEND_RPM / 60.0 * ticksPerRev;
-        if (changed && ticksPerSecond != lastVelocity) {
+        if (changed && (ticksPerSecond != lastVelocity || Double.isNaN(lastVelocity))) {
             motor.setVelocity(ticksPerSecond);
             lastVelocity = ticksPerSecond;
+            lastSendNanos = System.nanoTime();
         }
     }
 

@@ -5,27 +5,38 @@ import com.pedropathing.math.Pose;
 // Shared poses for every Red auto (three cycle, ExtraLoad, Safe, BackSide, GardenCycle), only the park pose is set per auto
 // Blue rotated 180 deg about (72, 72): x = 144 - x, y = 144 - y, heading + 180
 public abstract class ThreeCycleRedBase extends ThreeCycleAutoBase {
-    protected static final Pose SHOOT_POSE_1 = new Pose(54.7, 17, Math.toRadians(270));
-    protected static final Pose SHOOT_POSE_1_0 = new Pose(54.7, 20.0, Math.toRadians(270));
-    protected static final Pose SHOOT_POSE_1_1 = new Pose(58.7, 27, Math.toRadians(180));
+    protected static final Pose SHOOT_POSE_1 = new Pose(55.2401, 11.6444, Math.toRadians(270));
+    protected static final Pose SHOOT_POSE_1_0 = new Pose(55.2401, 14.6444, Math.toRadians(270));
+    protected static final Pose SHOOT_POSE_1_1 = new Pose(59.2401, 21.6444, Math.toRadians(180));
 
-    protected static final Pose INTAKE_POSE = new Pose(11.91101055806934, 15.5, Math.toRadians(180));
-    protected static final Pose INTAKE_CONTROL = new Pose(47.7, 9.71);
+    protected static final Pose INTAKE_POSE = new Pose(12.4511, 10.1444, Math.toRadians(180));
+    protected static final Pose INTAKE_CONTROL = new Pose(48.2401, 4.3544);
     // Pre-shoot 2 and shoot 2 moved 3.5 in toward the wall to match where the robot actually ends up, then pre-shoot 2 back out 1.5 in
-    protected static final Pose PRE_SHOOT_POSE_2 = new Pose(52.80090497737557, 129.70221530920061, Math.toRadians(100));
-    // RPM for volleys 2 and 3 from the teleop RPM math (Shooter/ShotCalculator) at these two poses,
-    // 39.5 in and 44.9 in from the opening. Redo them with that math if the poses move
-    protected static final double SHOT_2_RPM = 195;
-    protected static final double SHOT_3_RPM = 200;
-    protected static final Pose SHOOT_POSE_2 = new Pose(51.80090497737557, 135.0, Math.toRadians(100));
-    protected static final Pose SHOOT_2_CONTROL = new Pose(28.8815987933635, 99.970588235294116);
-    protected static final Pose SHOOT_2_CONTROL_2 = new Pose(28.8815987933635, 99.970588235294116);
-    protected static final Pose PARK_CONTROL = new Pose(36.91779788838613, 85.50075414781297);
+    // Volleys 2 and 3 aim this many degrees to the shooter's left (counterclockwise). 2026-12-04: at 0 they went in on
+    // the shooter's right edge every time. Teleop's shot math (with its 2.3 deg trim) aims at 107.6 here and 108.4 at
+    // shoot pose 2, 7-8.4 deg left; the model gave ~2 in of room at 0 where the balls touched, about 3 deg more
+    protected static final double SHOT_2_3_AIM_LEFT_DEG = 8;
+    protected static final Pose PRE_SHOOT_POSE_2 = new Pose(53.341, 124.3466, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
+    // RPM for volleys 2 and 3: model RPM here + 3.5, the gap between the model (188.5) and the accurate 192 at volley 1.
+    // 195 / 200 shot just over every time
+    protected static final double SHOT_2_RPM = 191;
+    protected static final double SHOT_3_RPM = 192;
+    // 1.5 in off the wall, the flower pickup ran into it
+    protected static final Pose SHOOT_POSE_2 = new Pose(52.341, 128.1444, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
+    protected static final Pose SHOOT_2_CONTROL = new Pose(29.4217, 94.615);
+    protected static final Pose SHOOT_2_CONTROL_2 = new Pose(29.4217, 94.615);
+    protected static final Pose PARK_CONTROL = new Pose(37.4579, 80.1452);
 
     // Extra flower on the park wall, set by hand so the 3.5 in shoot 2 shift doesn't push the pickup into the wall
-    protected static final Pose EXTRA_APPROACH_POSE = new Pose(16.29778469079939, 52.80090497737557, Math.toRadians(190));
-    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(12.5, 51.80090497737557, Math.toRadians(190));
-    protected static final Pose EXTRA_PARK_CONTROL = new Pose(24, 76);
+    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(13.0401, 46.4453, Math.toRadians(190));
+    // Was (16.8379, 47.4453), the robot turned into the flower that close to the wall
+    protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
+    protected static final Pose EXTRA_PARK_CONTROL = new Pose(24.5401, 70.6444);
+
+    // First shoot pose to pre-shoot pose 2 when the first shoot CELL tipped, around the HIVE on the park wall side.
+    // Robot center stays about 19 in out from the side of our CELL
+    protected static final Pose TIPPED_CONTROL_1 = new Pose(12, 34);
+    protected static final Pose TIPPED_CONTROL_2 = new Pose(12, 110);
 
     @Override protected Pose getShootPose1() { return SHOOT_POSE_1; }
     @Override protected Pose getShootPose1_0() { return SHOOT_POSE_1_0; }
@@ -42,5 +53,7 @@ public abstract class ThreeCycleRedBase extends ThreeCycleAutoBase {
     @Override protected Pose getExtraApproachPose() { return EXTRA_APPROACH_POSE; }
     @Override protected Pose getExtraIntakeEndPose() { return EXTRA_INTAKE_END_POSE; }
     @Override protected Pose getExtraParkControl() { return EXTRA_PARK_CONTROL; }
+    @Override protected Pose getTippedControl1() { return TIPPED_CONTROL_1; }
+    @Override protected Pose getTippedControl2() { return TIPPED_CONTROL_2; }
     @Override protected boolean isRed() { return true; }
 }

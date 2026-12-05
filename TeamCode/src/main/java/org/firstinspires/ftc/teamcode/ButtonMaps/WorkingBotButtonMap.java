@@ -1,16 +1,24 @@
 package org.firstinspires.ftc.teamcode.ButtonMaps;
 
 import com.pedropathing.math.Pose;
+import org.firstinspires.ftc.teamcode.Autonomous.SimpleParkBase;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
 import org.firstinspires.ftc.robotcore.external.Telemetry;
 import org.firstinspires.ftc.teamcode.Limelight.Limelight;
 import org.firstinspires.ftc.teamcode.Limelight.LimelightBlue;
+import org.firstinspires.ftc.teamcode.Limelight.calculatePosition;
 import org.firstinspires.ftc.teamcode.Localization.KalmanPositionFilter;
+import org.firstinspires.ftc.teamcode.Localization.SlipDetector;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
+import com.qualcomm.robotcore.hardware.IMU;
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
 import org.firstinspires.ftc.teamcode.MotorPowers;
 import org.firstinspires.ftc.teamcode.Robot;
 import org.firstinspires.ftc.teamcode.BallCounter;
-import org.firstinspires.ftc.teamcode.IntakeBallDetector;
+import org.firstinspires.ftc.teamcode.Shooter.AutoShootCheck;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCounter;
 import org.firstinspires.ftc.teamcode.TeleOp.TeleOpData;
@@ -18,36 +26,63 @@ import org.firstinspires.ftc.teamcode.TeleOp.TeleOpData;
 import java.util.Locale;
 
 // Gamepad 1: drive, hold RT to aim at our HIVE, hold LT to strafe along the shooting line while aiming,
-//            A = turn the intake to face the nearest flower, hold left bumper = wiggle side to side to free a stuck
-//            flower, hold right bumper = shoot, back = relocalize from the Limelight
-// Gamepad 2: triggers intake, bumpers transfer, x flower, back = make the current facing forward,
-//            dpad up fixed RPM / down automatic RPM, ball count: dpad right +1, dpad left -1, B = 4, A = 0
+//            B = turn the strafe around, hold left bumper = wiggle side to side to free a stuck flower, right
+//            bumper = turn the intake to face the nearest flower when not aiming (it doesn't run the transfer), back =
+//            make the current facing forward. No dpad driving. Auto shoot mode (the
+//            default): while RT or LT is held it also shoots by itself once a simulated ball fed now goes in with room
+// Gamepad 2: right trigger intake (1.0, 0.5 while g2 RB or g1 RT / LT is held), left trigger reverse (-0.2, -0.5
+//            pressed all the way), right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
+//            hold a = transfer backwards, hold x flower, back = relocalize from the Limelight,
+//            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
+//            right stick all the way up = fixed RPM, all the way down = automatic RPM, ball count: y +1, b = 4,
+//            left stick click = 0.
+//            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
+//            left stick all the way left = the ball went in
 public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: turning to aim ----------------
     // Turn power per radian of aim error. Higher = snappier aim, too high wobbles around the target
     public static double ROTATE_KP = 1.2;
-    // Turn power taken off per rad/s of turning, slows the turn before it gets there so it doesn't swing past.
-    // Raise it if the aim still overshoots, then raise ROTATE_KP for a faster aim. 0 turns it off
+    // Turn power per rad/s the robot turns slower than the aim heading moves, slows the turn before it gets there so
+    // it doesn't swing past. Raise it if the aim still overshoots, then raise ROTATE_KP for a faster aim. 0 turns it off
     public static double ROTATE_KD = 0.1;
+    // Turn power per rad/s the aim heading moves while driving, so the aim keeps up instead of trailing behind.
+    // Raise it if "aim err" stays on one side while strafing, lower it if the robot turns ahead of the aim. 0 turns it off
+    public static double ROTATE_KF = 0.15;
     public static double ROTATE_MAX_POWER = 0.7;
-    // Smallest turn power used outside the tolerance, so it doesn't stall just short of the target
-    public static double ROTATE_MIN_POWER = 0.06;
+    // Smallest turn power used outside the tolerance, so it doesn't stall just short of the target. At a 12.5 V battery,
+    // scaled up as the battery drops. 2026-12-04 teleop: at 0.06 (not scaled) the aim stalled 3-4 deg short for up to
+    // 16 s (0.07-0.08 sent at 9.7-10.5 V, about 0.06 at 12.5 V), so auto shoot never fed. About 0.075 at 12.5 V
+    // turned it slowly, 0.096 turned it
+    public static double ROTATE_MIN_POWER = 0.09;
     public static double ROTATE_TOLERANCE_DEG = 1;
 
-    // ---------------- Tuning: shooting (g1 right bumper) ----------------
-    // Transfer and intake power while g1 right bumper is held (same direction as g2 right bumper / right trigger)
-    public static double SHOOT_TRANSFER_POWER = 0.7;
-    public static double SHOOT_INTAKE_POWER = 0.6;
+    // ---------------- Tuning: transfer and intake ----------------
+    // Transfer power for g2's right bumper, a (backwards) and auto shoot feeding
+    public static double SHOOT_TRANSFER_POWER = 1.0;
+    // Intake power while auto shoot feeds and the intake trigger isn't held (same low power as below)
+    public static double SHOOT_INTAKE_POWER = 0.5;
+    // g2 right trigger intake power, lower while g2 holds right bumper or g1 holds either trigger
+    public static double INTAKE_POWER = 1.0;
+    public static double INTAKE_WITH_TRANSFER_POWER = 0.5;
+    // g2 left trigger runs the intake backwards: light below OUTTAKE_FULL_TRIGGER, full past it
+    public static double OUTTAKE_LIGHT_POWER = -0.2;
+    public static double OUTTAKE_FULL_POWER = -0.5;
+    public static double OUTTAKE_FULL_TRIGGER = 0.95;
+    // Triggers past this count as pressed
+    public static double INTAKE_TRIGGER_PRESSED = 0.1;
+    // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
+    private final AutoShootCheck shootCheck = new AutoShootCheck();
+    public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
     // The strafe line runs along x, this many inches from the field center (along y) on the robot's side, measured
     // to the robot's center. Bigger = strafes further from the HIVE. Auto shot 1 is at about 52
-    public static double STRAFE_LINE_DISTANCE = 55;
+    public static double STRAFE_LINE_DISTANCE = 48;
     // How far the robot strafes to the left and to the right of our HIVE, as seen from the shooter looking at it, inches
-    public static double STRAFE_LEFT = 12;
-    public static double STRAFE_RIGHT = 12;
+    public static double STRAFE_LEFT = 32;
+    public static double STRAFE_RIGHT = 32;
     // Power along the line while strafing. Faster makes the moving shot math matter more
-    public static double STRAFE_POWER = 0.45;
+    public static double STRAFE_POWER = 0.8;
     // Getting onto the line: power per inch away, the most power used, and how close counts as on the line
     public static double APPROACH_KP = 0.08;
     public static double APPROACH_MAX_POWER = 1.0;
@@ -56,6 +91,8 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double LINE_KP = 0.05;
     // Turns around this many inches before the end of the line (the robot slides a little while reversing)
     public static double END_TOLERANCE = 1.5;
+    // When holding one spot on the line (tests), stops pushing this close to it, inches
+    public static double HOLD_TOLERANCE = 0.3;
 
     // ---------------- Tuning: wiggle (left bumper) ----------------
     // Goes this far right first, then twice this far left, then twice this far right, and so on (inches)
@@ -70,13 +107,38 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double WIGGLE_LEG_TIMEOUT = 0.5;
 
     // ---------------- Tuning: shooter ----------------
+    // Runs the clearance model only while RT / LT is held. It was 9 ms of a 36 ms loop (p90 24 ms, teleop
+    // 2026-11-30) every loop. Otherwise the RPM comes from ShotCalculator's model RPM table. False = every loop
+    public static boolean MODEL_ONLY_WHILE_AIMING = true;
+    // While aiming, the model runs every this many loops. 1 = every loop
+    // Replay (2026-11-30) with 2: on the loops in between, the ball's smallest gap to the opening's edge shrank 0.08 in
+    // (median), 0.41 (p90), 1.09 at worst (fast strafing and turning). Kept at 1: the aim matters more than the time
+    public static int MODEL_EVERY_LOOPS = 1;
+    // False = only the lines a driver needs (shot, modes, balls), set by the match teleops
+    public boolean debugTelemetry = true;
+    private int modelLoop = 0;
     // RPM used with dpad up (the old fixed value), and when the automatic RPM can't be worked out
     public static double FIXED_RPM = 192;
 
     // ---------------- Tuning: Limelight ----------------
     // Most Limelight position solves per second, more just adds loop time
     public static double LIMELIGHT_SOLVES_PER_SECOND = 15;
-    // Limelight poses averaged together for a g1 back relocalize
+    // Telemetry warns after this many seconds with no Limelight tag result
+    public static double LIMELIGHT_WARN_SECONDS = 2;
+    private long lastLimelightFrameNanos;
+    private String limelightInfo = "";
+    // Limelight position uses the odometry heading instead of the tags' own (much steadier). false = old tag only solve
+    public static boolean USE_ODOMETRY_HEADING = true;
+    // While the drive wheels and pods disagree (hit, pushed, pod skipping), the position gets this much less certain
+    // per second (square inches), so the Limelight pulls it back quickly. 0 turns it off
+    public static double SLIP_VARIANCE_PER_SECOND = 20;
+    // Skips Limelight frames while the robot is tilted more than this from how it sat at init (a tilted camera puts
+    // the position off). The Control Hub IMU is only read when a Limelight frame is used. false = no IMU reads
+    public static boolean USE_TILT_CHECK = true;
+    public static double TILT_LIMIT_DEG = 2;
+    // While tilted (a pod may be off the ground) the position gets this much less certain per second, square inches
+    public static double TILT_VARIANCE_PER_SECOND = 20;
+    // Limelight poses averaged together for a g2 back relocalize
     public static int RELOCALIZE_SAMPLES = 5;
     // Also take the heading from the Limelight on relocalize (false keeps the Pinpoint heading)
     public static boolean RELOCALIZE_HEADING = true;
@@ -90,8 +152,11 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: ball count ----------------
     // Count balls leaving from flywheel dips while the transfer feeds (ShotCounter has the thresholds)
     public static boolean COUNT_SHOTS = true;
-    // Intake power above this counts as g2 intaking
-    public static double INTAKE_HELD_POWER = 0.05;
+    // The counter keeps watching this many seconds after the transfer stops. Auto shoot stops feeding in the same loop
+    // the ball's RPM dip starts (the shot isn't ready any more), and the counter used to stop watching right there:
+    // 2026-12-04 it counted 0 of ~50 auto shoot balls
+    public static double COUNT_AFTER_FEED_SECONDS = 0.4;
+    private double lastFeedTime = Double.NEGATIVE_INFINITY;
 
     private static final double TRIGGER_PRESSED = 0.3;
     private static final double MM_PER_INCH = 25.4;
@@ -102,7 +167,17 @@ public class WorkingBotButtonMap extends PinpointBM {
     private final Limelight limelight;
     // getPosition() uses every HIVE tag, so the Blue class works for both alliances
     private final LimelightBlue limelightPosition;
-    private final KalmanPositionFilter positionFilter;
+    private final SlipDetector slipDetector = new SlipDetector();
+    private final DcMotorEx[] driveMotors;
+    private final double[] wheelVelocities = new double[4];
+    // Control Hub IMU, null if not found. Pitch and roll at the first read are the level values
+    private final IMU imu;
+    private boolean haveLevel = false;
+    private double levelPitchDeg, levelRollDeg;
+    private double tiltDeg = 0;
+    private boolean tilted = false;
+    // Remade only at init, when the start pose changes
+    private KalmanPositionFilter positionFilter;
     private long previousUpdateNanos = System.nanoTime();
     private long lastSolveNanos = 0;
     // Loop time for telemetry: this loop, a smoothed average and the slowest in the last second, seconds
@@ -120,12 +195,12 @@ public class WorkingBotButtonMap extends PinpointBM {
     private boolean havePinpointReading = false;
     private double startPinpointHeading = 0;
 
-    // Driving forward is away from our park wall, unless g2 back set a custom one (stored as a raw Pinpoint heading
+    // Driving forward is away from our park wall, unless g1 back set a custom one (stored as a raw Pinpoint heading
     // so Limelight corrections don't turn it)
     private boolean customForward = false;
     private double customForwardPinpointHeading = 0;
 
-    // g1 back relocalize: Limelight minus estimate offsets collected so far
+    // g2 back relocalize: Limelight minus estimate offsets collected so far
     private boolean relocalizing = false;
     private int relocalizeCount = 0;
     private double relocalizeSumX, relocalizeSumY, relocalizeSumCos, relocalizeSumSin;
@@ -152,15 +227,32 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // Shooter modes, kept until the other button is pressed
     private boolean automaticRPM = true;
+    // True = RT / LT shoot by themselves when ready, false = only g2 right bumper feeds. g2 right stick click switches
+    private boolean autoShootMode = true;
+    // g2 left stick click last loop, for the ball count 0 press
+    private boolean emptyButtonLast = false;
+    // This loop's auto shoot feed, for telemetry and the log
+    private boolean autoFeeding = false;
 
     // Balls in the robot, see BallCounter
     private final BallCounter ballCounter;
-    private final IntakeBallDetector intakeBallDetector = new IntakeBallDetector();
-    private final ShotCounter shotCounter = new ShotCounter();
+    private final ShotCounter shotCounter;
     private int lastShots = 0;
 
     // Results of this loop's getPowers(), used by getState()
     private ShotCalculator.Shot shot = null;
+    private KalmanPositionFilter.FieldPosition lastPosition = null;
+    private boolean limelightSolved = false;
+    private Pose lastLimelightPose = null;
+    // Limelight since the last log row (takeLimelightRow): results that came (with or without tags), frames with tags
+    // that were solved, poses the filter used (or reset to), the most tags in one frame, and why the last solved frame
+    // wasn't used. The log could only tell "no pose" before, not whether there was no frame, no tag or a check said no
+    private int rowResults, rowFrames, rowUsed, rowMaxTags;
+    private String rowWhy = "";
+    // getStatus() at init (pipeline, type, fps), empty until it answers
+    private String limelightStatus = "";
+    private long lastStatusNanos = 0;
+    private double lastHeadingError = 0;
 
     // Reused every loop so getPowers() / getState() don't make new objects
     private final MotorPowers drivePowers = new MotorPowers();
@@ -178,96 +270,317 @@ public class WorkingBotButtonMap extends PinpointBM {
             ll = new Limelight(r);
             ll.useAprilTagPipeline();
         } catch (Exception e) {
-            // No Limelight plugged in or configured, teleop still drives on the Pinpoint alone
-            telemetry.addLine("Limelight not found, running without it");
+            // No Limelight plugged in or configured, teleop still drives on the Pinpoint alone (noted below)
         }
         limelight = ll;
-        ballCounter = new BallCounter(g1, g2);
+        lastLimelightFrameNanos = System.nanoTime();
+        if (ll != null) {
+            // Shows the address from the robot config. On 2026-11-30 it was 192.168.43.1 (the hub itself), so no frame
+            // ever came; a new config with Scan should give the Limelight's own address (172.29.0.1 over USB)
+            limelightInfo = ll.getConnectionInfo();
+        }
+        if (ll == null) {
+            initNotes.add("Limelight not found, running without it");
+        }
+        ballCounter = new BallCounter(g1);
+        shotCounter = new ShotCounter(r.shootMotor);
         limelightPosition = new LimelightBlue(limelight, telemetry);
-        // Starts from where the auto ended. Without an auto the first Limelight pose sets the field position
-        Pose autoEndPose = TeleOpData.autoEndPose;
-        positionFilter = autoEndPose != null ? new KalmanPositionFilter(autoEndPose) : new KalmanPositionFilter();
-        telemetry.addData("Start pose", autoEndPose != null
-                ? String.format(Locale.US, "from auto (%.1f, %.1f, %.0f deg)",
-                        autoEndPose.x(), autoEndPose.y(), Math.toDegrees(autoEndPose.heading()))
-                : "no auto ran, waiting for the Limelight");
+        // Starts from where the auto ended. Without an auto, or one that ended too long ago (a practice run, then the
+        // robot was carried back), from the corner by our park spot (SimpleParkBase start). g1 x / y at init switch
+        double autoAge = TeleOpData.autoEndAgeSeconds();
+        autoPose = autoAge <= AUTO_POSE_MAX_AGE_SECONDS ? TeleOpData.autoEndPose : null;
+        staleAutoAgeSeconds = TeleOpData.autoEndPose != null && autoPose == null ? autoAge : Double.NaN;
+        cornerPose = red ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START;
+        setStartPose(autoPose != null);
+        // The model's RPM by distance, for when not aiming and as the model's starting guess. Made on the PC
+        // (tools/gen_model_table.ps1). If the settings changed since, it's built here on its own thread (a few seconds,
+        // the tested table is used until then)
+        if (ShotCalculator.USE_CLEARANCE_MODEL) {
+            ShotCalculator.loadOrBuildModelTable();
+            if (ShotCalculator.isSavedTableStale()) {
+                initNotes.add("RPM table out of date, building it now. Run tools/gen_model_table.ps1 and upload");
+            }
+        }
+        DcMotorEx[] motors = r.getDriveMotors();
+        boolean allMotors = true;
+        for (DcMotorEx m : motors) {
+            allMotors &= m != null;
+        }
+        driveMotors = allMotors ? motors : null;
+        IMU hubImu = USE_TILT_CHECK ? op.hardwareMap.tryGet(IMU.class, "imu") : null;
+        if (hubImu != null) {
+            // Hub stands on the right side at the back, USB ports up, motor ports toward the center. Only the size
+            // of the tilt is used, so it works the same if the logo really faces forward
+            hubImu.initialize(new IMU.Parameters(new RevHubOrientationOnRobot(
+                    RevHubOrientationOnRobot.LogoFacingDirection.BACKWARD,
+                    RevHubOrientationOnRobot.UsbFacingDirection.UP)));
+        } else if (USE_TILT_CHECK) {
+            initNotes.add("Control Hub IMU not found, no tilt check");
+        }
+        imu = hubImu;
+        // Level is how the robot sits at init (the floor and hub mount are never quite flat)
+        updateTilt();
+        for (String note : initNotes) {
+            telemetry.addLine(note);
+        }
+        addStartPoseTelemetry();
         // Used once, a later teleop run starts somewhere else
         TeleOpData.autoEndPose = null;
     }
 
+    // ---------------- Init checks (start pose and Limelight) ----------------
+    // An auto pose older than this at teleop init is not used (a match is about 10-20 s), seconds
+    public static double AUTO_POSE_MAX_AGE_SECONDS = 120;
+    // Limelight pose solves per second during init, to compare with the start pose
+    public static double INIT_LIMELIGHT_SOLVES_PER_SECOND = 5;
+    // Init warns when the Limelight pose and the start pose are further apart than this, inches / degrees
+    public static double START_POSE_WARN_INCHES = 6;
+    public static double START_POSE_WARN_DEG = 10;
+    // False = no g1 x / y start pose choice at init (the strafe tests always start in the corner)
+    public boolean startPoseChoice = true;
+    // Problems found while building, shown again on every init screen (init_loop telemetry replaces init's)
+    private final java.util.List<String> initNotes = new java.util.ArrayList<>();
+    private final Pose autoPose, cornerPose;
+    private final double staleAutoAgeSeconds;
+    private Pose startPose;
+    private boolean startFromAuto;
+    private boolean initXLast = false, initYLast = false;
+    private long lastInitSolveNanos = 0, initRateWindowNanos = System.nanoTime();
+    private int initFramesInWindow = 0, initTags = 0;
+    private double initFramesPerSecond = 0;
+    private Pose initLimelightPose = null;
+    private long initLimelightPoseNanos = 0;
+
+    // Starts the position filter over from the auto's end pose or the park corner. Only before the first loop
+    private void setStartPose(boolean fromAuto) {
+        startFromAuto = fromAuto && autoPose != null;
+        startPose = startFromAuto ? autoPose : cornerPose;
+        positionFilter = new KalmanPositionFilter(startPose);
+    }
+
+    private void addStartPoseTelemetry() {
+        String from = startFromAuto ? "from auto" : "park corner";
+        if (!startFromAuto && !Double.isNaN(staleAutoAgeSeconds)) {
+            from += String.format(Locale.US, " (auto pose %.0f s old, not used)", staleAutoAgeSeconds);
+        }
+        telemetry.addData("Start pose", "%s (%.1f, %.1f, %.0f deg)", from, startPose.x(), startPose.y(),
+                Math.toDegrees(startPose.heading()));
+        if (startPoseChoice) {
+            telemetry.addLine(autoPose != null ? "g1 x = start in the park corner, g1 y = start from the auto pose"
+                    : "g1 x / y: no auto pose, starting in the park corner");
+        }
+    }
+
+    // Call from the op mode's init_loop(): start pose choice, Limelight check and the init notes
+    public void initLoop() {
+        if (startPoseChoice) {
+            boolean x = g1.x, y = g1.y;
+            if (x && !initXLast) setStartPose(false);
+            if (y && !initYLast && autoPose != null) setStartPose(true);
+            initXLast = x;
+            initYLast = y;
+        }
+        for (String note : initNotes) {
+            telemetry.addLine(note);
+        }
+        if (ShotCalculator.isModelTableBuilding()) {
+            telemetry.addLine("RPM table building...");
+        }
+        addStartPoseTelemetry();
+        checkLimelightAtInit();
+    }
+
+    // Shows whether the Limelight answers, how many tag frames a second it sends, and how far its pose is from the
+    // start pose. On 2026-11-30 a wrong config address gave no frames for days without anyone seeing it
+    private void checkLimelightAtInit() {
+        if (limelight == null) {
+            telemetry.addLine("LIMELIGHT: NOT FOUND (robot config has no \"limelight\")");
+            return;
+        }
+        long now = System.nanoTime();
+        limelight.update();
+        if (limelight.isNewFrame()) {
+            initFramesInWindow++;
+            lastLimelightFrameNanos = now;
+            initTags = limelight.getFiducialResults().size();
+            if (initTags > 0 && now - lastInitSolveNanos >= 1e9 / INIT_LIMELIGHT_SOLVES_PER_SECOND) {
+                lastInitSolveNanos = now;
+                // The tags' own heading, the odometry hasn't moved yet so it can't check anything
+                limelightPosition.knownHeading = Double.NaN;
+                Pose p = limelightPosition.getPedroPose();
+                if (p != null) {
+                    initLimelightPose = p;
+                    initLimelightPoseNanos = now;
+                }
+            }
+        }
+        if (now - initRateWindowNanos >= 1_000_000_000L) {
+            initFramesPerSecond = initFramesInWindow * 1e9 / (now - initRateWindowNanos);
+            initFramesInWindow = 0;
+            initRateWindowNanos = now;
+        }
+        // Its own status once a second until it answers: a pipeline that isn't AprilTag ("fiducial") sees no tags
+        if (limelightStatus.isEmpty() && limelight.isConnected() && now - lastStatusNanos >= 1_000_000_000L) {
+            lastStatusNanos = now;
+            String status = limelight.readStatus();
+            if (status != null) {
+                limelightStatus = status;
+            }
+        }
+        if (!limelightStatus.isEmpty()) {
+            boolean aprilTag = limelightStatus.contains("fiducial");
+            telemetry.addData(aprilTag ? "Limelight status" : "LIMELIGHT PIPELINE IS NOT APRILTAG", limelightStatus);
+        }
+        double sinceFrame = (now - lastLimelightFrameNanos) / 1e9;
+        if (!limelight.isConnected()) {
+            telemetry.addData("LIMELIGHT", "NOT ANSWERING, check the config address / USB port (%s)", limelightInfo);
+        } else if (sinceFrame > 1) {
+            telemetry.addData("Limelight", "answers, no tags in view for %.0f s (fine if no HIVE tag is in sight)",
+                    sinceFrame);
+        } else {
+            telemetry.addData("Limelight", "OK, %.0f tag frames/s, %d tags", initFramesPerSecond, initTags);
+        }
+        if (initLimelightPose != null && now - initLimelightPoseNanos < 1_000_000_000L) {
+            double dist = Math.hypot(initLimelightPose.x() - startPose.x(), initLimelightPose.y() - startPose.y());
+            double turn = Math.toDegrees(Math.abs(Math.IEEEremainder(
+                    initLimelightPose.heading() - startPose.heading(), 2 * Math.PI)));
+            boolean off = dist > START_POSE_WARN_INCHES || turn > START_POSE_WARN_DEG;
+            telemetry.addData(off ? "START POSE LOOKS WRONG" : "Limelight pose",
+                    "(%.1f, %.1f, %.0f deg), %.1f in / %.0f deg from the start pose%s", initLimelightPose.x(),
+                    initLimelightPose.y(), Math.toDegrees(initLimelightPose.heading()), dist, turn,
+                    off ? ". The Limelight corrects it after start, or g2 back relocalizes" : "");
+        }
+    }
+
     @Override
     public MotorPowers getPowers() {
+        readG2Buttons();
+        long startNanos = System.nanoTime();
         robot.pinpointUpdate();
         readPinpoint();
+        long pinpointNanos = System.nanoTime();
         KalmanPositionFilter.FieldPosition position = updatePosition();
+        long positionNanos = System.nanoTime();
+        maxPinpointMs = Math.max(maxPinpointMs, (pinpointNanos - startNanos) / 1e6);
+        maxPositionMs = Math.max(maxPositionMs, (positionNanos - pinpointNanos) / 1e6);
         boolean fieldPoseKnown = positionFilter.hasFieldPose();
 
-        if (g2.backWasPressed()) {
+        if (g1.backWasPressed()) {
             customForward = true;
             customForwardPinpointHeading = pinpointHeading;
         }
-        if (g1.backWasPressed() && limelight != null) {
+        if (g2.backWasPressed() && limelight != null) {
             relocalizing = true;
             relocalizeCount = 0;
             relocalizeSumX = relocalizeSumY = relocalizeSumCos = relocalizeSumSin = 0;
         }
 
-        double forward = getDpadForward(g1.dpad_up, g1.dpad_down);
-        double right = getDpadRight(g1.dpad_left, g1.dpad_right);
+        // Left stick only, the dpad doesn't drive
         getMovement(g1.left_stick_x, g1.left_stick_y, stickMovement);
-        forward += stickMovement[0];
-        right += stickMovement[1];
+        double forward = stickMovement[0];
+        double right = stickMovement[1];
         // Only the right stick turns, the bumpers don't
         double driverRotate = getRotation(g1.right_stick_x);
         boolean driverTranslating = forward != 0 || right != 0;
         boolean driverRotating = driverRotate != 0;
 
-        boolean strafeHeld = g1.left_trigger > TRIGGER_PRESSED;
+        boolean strafeHeld = isStrafeHeld();
         boolean aimHeld = g1.right_trigger > TRIGGER_PRESSED;
         boolean aiming = (strafeHeld || aimHeld) && fieldPoseKnown;
+        lastAiming = aiming;
         if (!strafeHeld || driverTranslating) {
             // Getting back onto the line first once the trigger is held again or the driver lets go
             strafeStage = StrafeStage.APPROACH;
         }
+        // B turns the strafe around. Read every loop so an old press doesn't count later
+        if (g1.bWasPressed() && strafeStage == StrafeStage.STRAFE) {
+            strafeDirection = -strafeDirection;
+        }
 
+        long aimStartNanos = System.nanoTime();
+        // The clearance model only while aiming: otherwise the heading isn't used, and the model RPM table (built at
+        // init) gives the RPM, also for shooting without aiming
+        boolean wantModel = ShotCalculator.USE_CLEARANCE_MODEL && (aiming || !MODEL_ONLY_WHILE_AIMING);
+        // Every MODEL_EVERY_LOOPS loops, the loops in between reuse its last correction on this loop's plain aim
+        boolean useModel = wantModel && (modelLoop++ % Math.max(1, MODEL_EVERY_LOOPS) == 0);
         shot = fieldPoseKnown ? ShotCalculator.solve(position.xInches, position.yInches, position.headingRadians,
-                velX, velY, accelX, accelY, turnRate, red) : null;
+                velX, velY, accelX, accelY, turnRate, red, useModel, wantModel && !useModel, true) : null;
+        if (!wantModel) {
+            // Run it on the first loop of the next aim
+            modelLoop = 0;
+        }
+        maxAimMs = Math.max(maxAimMs, (System.nanoTime() - aimStartNanos) / 1e6);
         boolean shotValid = shot != null && shot.valid;
         double headingError = shotValid
                 ? Math.IEEEremainder(shot.heading - position.headingRadians, 2 * Math.PI) : 0;
+        lastPosition = position;
+        lastHeadingError = headingError;
 
-        if (g1.aWasPressed() && fieldPoseKnown) {
+        // Pressing the g1 shoot bumper (right) turns to the nearest flower. Read every loop so an old press doesn't count later
+        if (g1.rightBumperWasPressed() && fieldPoseKnown) {
             flowerTurning = true;
             flowerTargetHeading = getNearestFlowerHeading(position.xInches - 72, position.yInches - 72);
         }
-        if (driverRotating) {
+        // Aiming at the goal wins over the flower turn
+        if (driverRotating || aiming) {
             flowerTurning = false;
         }
 
-        // Rotation: the driver always wins, then the A turn, otherwise aim while a trigger is held
+        // Rotation: the driver always wins, then aim while a trigger is held, otherwise the flower turn
         double rotate = driverRotate;
         if (flowerTurning) {
             double flowerError = Math.IEEEremainder(flowerTargetHeading - position.headingRadians, 2 * Math.PI);
-            rotate = getAimRotationPower(flowerError);
+            rotate = getAimRotationPower(flowerError, 0);
             if (rotate == 0) {
                 flowerTurning = false;
             }
         } else if (!driverRotating && aiming && shotValid) {
-            rotate = getAimRotationPower(headingError);
+            rotate = getAimRotationPower(headingError, shot.headingRate);
         }
 
-        telemetry.addData("Field pose", "known(%b) x(%.1f) y(%.1f) heading(%.1f deg)", fieldPoseKnown,
-                position.xInches, position.yInches, Math.toDegrees(position.headingRadians));
+        if (debugTelemetry) {
+            telemetry.addData("Field pose", "known(%b) x(%.1f) y(%.1f) heading(%.1f deg)", fieldPoseKnown,
+                    position.xInches, position.yInches, Math.toDegrees(position.headingRadians));
+        }
         if (shotValid) {
             telemetry.addData("Shot", "dist %.1f in, rpm %.0f, aim err %.1f deg",
                     shot.distance, shot.rpm, Math.toDegrees(headingError));
+            if (debugTelemetry) {
+                telemetry.addData("Moving shot", "opening %.1f in, air %.2f s, aim turns %.0f deg/s, robot %.0f deg/s",
+                        shot.openingDistance, shot.flightTime, Math.toDegrees(shot.headingRate), Math.toDegrees(turnRate));
+            }
+            if (debugTelemetry && ShotCalculator.USE_CLEARANCE_MODEL) {
+                String table = ShotCalculator.isModelTableBuilding() ? "building (out of date, run the table script)"
+                        : ShotCalculator.isTableFromFile() ? "from PC"
+                        : ShotCalculator.isModelTableBuilt() ? "built here (out of date, run the table script)" : "none";
+                String mode = shot.fromModel ? "aiming" : shot.modelHeld ? "no shot, holding last"
+                        : useModel ? "no shot, table" : "not aiming, table";
+                telemetry.addData("Clearance model", "%s, gap %.1f in, RPM table %s", mode, shot.clearance, table);
+            }
         } else {
             telemetry.addData("Shot", "none");
         }
-        telemetry.addData("Modes", "rpm %s%s", getRPMModeName(),
+        // Shown in matches too: without frames the position is odometry only and drifts
+        double sinceFrame = (System.nanoTime() - lastLimelightFrameNanos) / 1e9;
+        if (limelight != null && sinceFrame > LIMELIGHT_WARN_SECONDS) {
+            telemetry.addData("LIMELIGHT", "no tag results for %.0f s, %s (%s)", sinceFrame,
+                    limelight.isConnected() ? "it answers, no tags seen" : "NOT ANSWERING, check the config address",
+                    limelightInfo);
+        }
+        // Tests don't use auto shoot, so they don't show a shoot mode
+        String shootMode = !isAutoShootAllowed() ? ""
+                : !autoShootMode ? ", shoot normal" : g2.left_bumper ? ", shoot auto (HELD by g2)" : ", shoot auto";
+        telemetry.addData("Modes", "rpm %s%s%s", getRPMModeName(), shootMode,
                 relocalizing ? ", RELOCALIZING" : "");
-        telemetry.addData("Loop", "%.1f ms, avg %.1f ms, max %.1f ms",
-                loopSeconds * 1000, averageLoopSeconds * 1000, shownMaxLoopSeconds * 1000);
+        if (debugTelemetry) {
+            telemetry.addData("Position", "sd %.2f in, wheels vs pods %.1f in/s%s", positionFilter.getPositionSigma(),
+                    slipDetector.getDifference(), slipDetector.isSlipping() ? ", SLIPPING" : "");
+            if (imu != null) {
+                telemetry.addData("Tilt", "%.1f deg%s", tiltDeg, tilted ? ", TILTED (Limelight skipped)" : "");
+            }
+            telemetry.addData("Loop", "%.1f ms, avg %.1f ms, max %.1f ms",
+                    loopSeconds * 1000, averageLoopSeconds * 1000, shownMaxLoopSeconds * 1000);
+        }
 
         // Translation: the driver always wins, then the wiggle, otherwise strafe while LT is held
         boolean wiggleHeld = g1.left_bumper && !driverTranslating;
@@ -344,24 +657,87 @@ public class WorkingBotButtonMap extends PinpointBM {
         fieldPowerY = wiggleRightY * power;
     }
 
-    private double getAimRotationPower(double error) {
+    // targetRate = how fast the target heading moves, rad/s counterclockwise (0 for a target that stays put)
+    private double getAimRotationPower(double error, double targetRate) {
+        // Keeps turning with the target, even inside the tolerance
+        double feedforward = targetRate * ROTATE_KF;
         if (Math.abs(error) < Math.toRadians(ROTATE_TOLERANCE_DEG)) {
-            return 0;
+            return -Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, feedforward));
         }
-        // Counterclockwise power: toward the target, minus some for how fast it already turns
-        double ccw = error * ROTATE_KP - turnRate * ROTATE_KD;
+        // Counterclockwise power: toward the target, minus some for how fast it closes in
+        double ccw = error * ROTATE_KP + (targetRate - turnRate) * ROTATE_KD;
         if (Math.signum(ccw) == Math.signum(error)) {
             // Still pushing toward the target, keep at least the min power so it doesn't stall
-            ccw = Math.signum(error) * Math.max(ROTATE_MIN_POWER, Math.abs(ccw));
+            double minPower = ROTATE_MIN_POWER * Math.min(1.6, robot.getShooterVoltageScale());
+            ccw = Math.signum(error) * Math.max(minPower, Math.abs(ccw));
         }
         // Pushing the other way means it comes in too fast, that brakes it
-        ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw));
+        ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw + feedforward));
         // Headings grow counterclockwise and rotation power is clockwise
         return -ccw;
     }
 
+    // ---------------- Tuning: radial strafe (tests only) ----------------
+    // Instead of along the strafe line, back and forth straight toward and away from our CELL, at the HIVE's x.
+    // Robot center distance from the CELL at the near and far ends, inches (farther hits the wall), and the power
+    public static double RADIAL_NEAR = 26;
+    public static double RADIAL_FAR = 48;
+    public static double RADIAL_POWER = 0.6;
+    // Where it sits for the hold at the end, inches from the CELL
+    public static double RADIAL_HOLD = 37;
+
+    // Inches to the nearer end of the strafe (or radial) line, for tests that only feed near or away from the ends.
+    // NaN until strafing
+    private double lastEndDistance = Double.NaN;
+    public double getEndDistance() { return lastEndDistance; }
+    public double getAccelX() { return accelX; }
+    public double getAccelY() { return accelY; }
+
+    // True = LT drives toward and away from the CELL (RADIAL_ settings) instead of along the strafe line. Tests only
+    protected boolean isRadialStrafe() { return false; }
+
+    // Back and forth straight toward and away from our CELL. Same stages as the strafe
+    private void setRadialFieldPower(KalmanPositionFilter.FieldPosition position) {
+        double hiveX = 72 + (red ? -ShotCalculator.HIVE_X_FROM_CENTER : ShotCalculator.HIVE_X_FROM_CENTER);
+        double side = position.yInches >= 72 ? 1 : -1;
+        double cellY = 72 + side * ShotCalculator.CELL_Y_FROM_CENTER;
+        double nearY = cellY + side * RADIAL_NEAR;
+        double farY = cellY + side * RADIAL_FAR;
+        double minY = Math.min(nearY, farY);
+        double maxY = Math.max(nearY, farY);
+        double holdX = getStrafeHoldX();
+        double targetY = !Double.isNaN(holdX) ? cellY + side * RADIAL_HOLD
+                : Math.max(minY, Math.min(maxY, position.yInches));
+        if (strafeStage == StrafeStage.APPROACH || !Double.isNaN(holdX)) {
+            double errorX = hiveX - position.xInches;
+            double errorY = targetY - position.yInches;
+            double distance = Math.hypot(errorX, errorY);
+            double tolerance = Double.isNaN(holdX) ? APPROACH_TOLERANCE : HOLD_TOLERANCE;
+            if (distance > tolerance || !Double.isNaN(holdX)) {
+                double power = distance < tolerance ? 0 : Math.min(APPROACH_MAX_POWER, distance * APPROACH_KP);
+                fieldPowerX = distance > 0 ? errorX / distance * power : 0;
+                fieldPowerY = distance > 0 ? errorY / distance * power : 0;
+                return;
+            }
+            strafeStage = StrafeStage.STRAFE;
+            strafeDirection = (maxY - position.yInches) > (position.yInches - minY) ? 1 : -1;
+        }
+        if (strafeDirection > 0 && position.yInches >= maxY - END_TOLERANCE) {
+            strafeDirection = -1;
+        } else if (strafeDirection < 0 && position.yInches <= minY + END_TOLERANCE) {
+            strafeDirection = 1;
+        }
+        lastEndDistance = Math.min(position.yInches - minY, maxY - position.yInches);
+        fieldPowerY = strafeDirection * RADIAL_POWER;
+        fieldPowerX = Math.max(-0.5, Math.min(0.5, (hiveX - position.xInches) * LINE_KP));
+    }
+
     // Sets the field (x, y) power: get onto the strafe line as fast as possible, then go back and forth along it
     private void setStrafeFieldPower(KalmanPositionFilter.FieldPosition position) {
+        if (isRadialStrafe()) {
+            setRadialFieldPower(position);
+            return;
+        }
         double hiveX = 72 + (red ? -ShotCalculator.HIVE_X_FROM_CENTER : ShotCalculator.HIVE_X_FROM_CENTER);
         double side = position.yInches >= 72 ? 1 : -1;
         double lineY = 72 + side * STRAFE_LINE_DISTANCE;
@@ -386,11 +762,23 @@ public class WorkingBotButtonMap extends PinpointBM {
             // Head for the far end first so the first sweep is a full one
             strafeDirection = (maxX - position.xInches) > (position.xInches - minX) ? 1 : -1;
         }
+        double holdX = getStrafeHoldX();
+        if (!Double.isNaN(holdX)) {
+            // Sit at holdX on the line instead of going back and forth
+            double errorX = holdX - position.xInches;
+            double errorY = lineY - position.yInches;
+            double distance = Math.hypot(errorX, errorY);
+            double power = distance < HOLD_TOLERANCE ? 0 : Math.min(APPROACH_MAX_POWER, distance * APPROACH_KP);
+            fieldPowerX = distance > 0 ? errorX / distance * power : 0;
+            fieldPowerY = distance > 0 ? errorY / distance * power : 0;
+            return;
+        }
         if (strafeDirection > 0 && position.xInches >= maxX - END_TOLERANCE) {
             strafeDirection = -1;
         } else if (strafeDirection < 0 && position.xInches <= minX + END_TOLERANCE) {
             strafeDirection = 1;
         }
+        lastEndDistance = Math.min(position.xInches - minX, maxX - position.xInches);
         fieldPowerX = strafeDirection * STRAFE_POWER;
         fieldPowerY = Math.max(-0.5, Math.min(0.5, (lineY - position.yInches) * LINE_KP));
     }
@@ -421,6 +809,45 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
     }
 
+    // Compares the drive wheel speeds with the pods, and loosens the estimate while they disagree
+    private void updateSlip(double deltaTimeSeconds) {
+        if (driveMotors == null || deltaTimeSeconds <= 0) {
+            return;
+        }
+        for (int i = 0; i < 4; i++) {
+            wheelVelocities[i] = driveMotors[i].getVelocity();
+        }
+        // Pinpoint speeds are in its own field frame, turned into the robot frame here
+        double cos = Math.cos(pinpointHeading);
+        double sin = Math.sin(pinpointHeading);
+        double podForward = (cos * pinpointVelX + sin * pinpointVelY) / MM_PER_INCH;
+        double podLeft = (-sin * pinpointVelX + cos * pinpointVelY) / MM_PER_INCH;
+        if (slipDetector.update(wheelVelocities, podForward, podLeft, deltaTimeSeconds)) {
+            positionFilter.addUncertainty(SLIP_VARIANCE_PER_SECOND * deltaTimeSeconds, 0);
+        }
+    }
+
+    // Reads the Control Hub IMU (slow, so only when a Limelight frame is used) and checks the tilt from level
+    private void updateTilt() {
+        if (imu == null || !USE_TILT_CHECK) {
+            tilted = false;
+            return;
+        }
+        YawPitchRollAngles angles = imu.getRobotYawPitchRollAngles();
+        double pitch = angles.getPitch(AngleUnit.DEGREES);
+        double roll = angles.getRoll(AngleUnit.DEGREES);
+        if (!Double.isFinite(pitch) || !Double.isFinite(roll)) {
+            return;
+        }
+        if (!haveLevel) {
+            levelPitchDeg = pitch;
+            levelRollDeg = roll;
+            haveLevel = true;
+        }
+        tiltDeg = Math.hypot(pitch - levelPitchDeg, roll - levelRollDeg);
+        tilted = tiltDeg > TILT_LIMIT_DEG;
+    }
+
     // Runs the filter on this loop's Pinpoint reading plus a Limelight pose when there is a new one
     private KalmanPositionFilter.FieldPosition updatePosition() {
         long now = System.nanoTime();
@@ -430,31 +857,99 @@ public class WorkingBotButtonMap extends PinpointBM {
 
         Pose limelightPose = null;
         double latency = 0;
+        limelightSolved = false;
+        double positionVariance = 0;
+        double headingVariance = 0;
         if (limelight != null) {
             limelight.update();
             // Only solve new frames, and not more often than LIMELIGHT_SOLVES_PER_SECOND
             boolean solveDue = now - lastSolveNanos >= 1_000_000_000.0 / LIMELIGHT_SOLVES_PER_SECOND;
             if (solveDue && limelight.isNewFrame()) {
+                lastLimelightFrameNanos = now;
                 lastSolveNanos = now;
-                limelightPose = limelightPosition.getPedroPose();
                 latency = limelight.getLatencySeconds();
+                // The position uses the odometry heading from when the image was taken. Not while relocalizing, which
+                // may be fixing a wrong heading
+                limelightPosition.knownHeading = USE_ODOMETRY_HEADING && positionFilter.hasFieldPose() && !relocalizing
+                        ? positionFilter.headingSecondsAgo(latency) - calculatePosition.PEDRO_HEADING_OFFSET
+                        : Double.NaN;
+                limelightPose = limelightPosition.getPedroPose();
+                limelightSolved = true;
+                lastLimelightPose = limelightPose;
+                rowFrames++;
+                rowMaxTags = Math.max(rowMaxTags, limelightPosition.lastTagCount);
+                if (limelightPose == null) {
+                    rowWhy = positionFailReason();
+                }
+                // Frames from far away, from one tag, or taken while moving or turning count for less
+                positionVariance = KalmanPositionFilter.limelightPositionVariance(limelightPosition.lastTagDistanceInches,
+                        limelightPosition.lastSingleTag, Math.hypot(velX, velY));
+                headingVariance = KalmanPositionFilter.limelightHeadingVariance(limelightPosition.lastTagDistanceInches,
+                        limelightPosition.lastSingleTag, turnRate);
+                if (!limelightPosition.lastHeadingFromTags) {
+                    // The heading is just the odometry's own, so it can't correct anything
+                    headingVariance = 1e6;
+                }
+                updateTilt();
+                if (tilted && limelightPose != null) {
+                    limelightPose = null;
+                    rowWhy = String.format(java.util.Locale.US, "tilt %.1f deg", tiltDeg);
+                }
             }
+        }
+        long limelightDoneNanos = System.nanoTime();
+        maxLimelightMs = Math.max(maxLimelightMs, (limelightDoneNanos - now) / 1e6);
+        updateSlip(deltaTimeSeconds);
+        long slipDoneNanos = System.nanoTime();
+        maxSlipMs = Math.max(maxSlipMs, (slipDoneNanos - limelightDoneNanos) / 1e6);
+        if (tilted && deltaTimeSeconds > 0) {
+            positionFilter.addUncertainty(TILT_VARIANCE_PER_SECOND * deltaTimeSeconds, 0);
         }
 
         if (relocalizing && limelightPose != null) {
+            rowUsed++;
             addRelocalizeSample(limelightPose);
             // The old estimate is not trusted while relocalizing, the Limelight samples replace it
             limelightPose = null;
         }
         KalmanPositionFilter.FieldPosition position = positionFilter.update(
-                pinpointX, pinpointY, pinpointHeading, limelightPose, latency, deltaTimeSeconds);
+                pinpointX, pinpointY, pinpointHeading, limelightPose, latency, positionVariance, headingVariance,
+                deltaTimeSeconds);
+        if (limelightPose != null) {
+            int result = positionFilter.getLastLimelightResult();
+            if (result == KalmanPositionFilter.LIMELIGHT_USED || result == KalmanPositionFilter.LIMELIGHT_RESET) {
+                rowUsed++;
+            } else if (result == KalmanPositionFilter.LIMELIGHT_REJECTED) {
+                rowWhy = "outlier";
+            }
+        }
+        if (limelight != null) {
+            rowResults += limelight.takeNewResults();
+        }
         if (!relocalizing && relocalizeCount > 0) {
             // A relocalize just finished, use the moved estimate this loop
             relocalizeCount = 0;
             position = positionFilter.getPosition();
         }
         updateVelocity(position.headingRadians, deltaTimeSeconds);
+        maxFilterMs = Math.max(maxFilterMs, (System.nanoTime() - slipDoneNanos) / 1e6);
         return position;
+    }
+
+    // Why calculatePosition gave no pose for the frame it just solved, for the log
+    private String positionFailReason() {
+        calculatePosition c = limelightPosition;
+        switch (c.lastFailCode) {
+            case 0: return "no tag list";
+            case 1: return "no tags";
+            case 2:
+                if (c.lastOtherIdTags >= c.lastTagCount) return "not HIVE ids";
+                if (c.lastBadHeightTags > 0) return "camera height off";
+                if (c.lastMovingTags > 0) return "CELL moving";
+                return "no usable tag";
+            case 3: return "heading check";
+            default: return "no pose";
+        }
     }
 
     // Collects how far the Limelight says the estimate is off, then moves the estimate by the average
@@ -520,23 +1015,117 @@ public class WorkingBotButtonMap extends PinpointBM {
     }
 
     // This loop's shot, null without a field position
-    protected ShotCalculator.Shot getShot() {
+    public ShotCalculator.Shot getShot() {
         return shot;
     }
+
+    // Hold LT to strafe, StrafeShootTest replaces this
+    protected boolean isStrafeHeld() {
+        return g1.left_trigger > TRIGGER_PRESSED;
+    }
+
+    // X on the strafe line to sit at instead of strafing back and forth, NaN to strafe (tests override this)
+    protected double getStrafeHoldX() { return Double.NaN; }
+
+    // g1 no longer runs the transfer, only tests that replace this (StrafeShootTest) shoot with it
+    protected boolean isShootHeld() {
+        return false;
+    }
+
+    // The tests (StrafeShootTest, ShootTestButtonMap) turn auto shoot off, so they work as before
+    protected boolean isAutoShootAllowed() {
+        return true;
+    }
+
+    // Auto shoot mode, RT or LT held, the flywheel not on the spin up ramp, and a ball fed now would go in with room
+    // to spare (AutoShootCheck). The model's no shot verdict and simulation only count with automatic RPM
+    private boolean isAutoShootReady(double targetRPM) {
+        if (!autoShootMode || !isAutoShootAllowed() || !lastAiming) {
+            // Clears the last results
+            shootCheck.isReady(null, false, 0, 0, 0, 0, 0, 0, 0, 0, red, 0, 0, false, 0);
+            return false;
+        }
+        KalmanPositionFilter.FieldPosition p = lastPosition;
+        return shootCheck.isReady(shot, automaticRPM,
+                p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
+                p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
+                robot.getShootRPM(), targetRPM, robot.isShooterRamping(), lastHeadingError);
+    }
+
+    // This loop's simulated gap for a ball fed now and the gap auto shoot needs, inches. NaN when not simulated
+    public double getReleaseRPM() { return shootCheck.releaseRPM; }
+    public double getSimGap() { return shootCheck.simGap; }
+    public double getNeededGap() { return shootCheck.neededGap; }
+
+    public boolean isAutoShootMode() { return autoShootMode; }
+    public boolean isAutoFeeding() { return autoFeeding; }
+
+    // Slowest time in each part of getPowers() since the last call, ms: Pinpoint read, position filter (with the
+    // Limelight), shot solve. Fills out and starts over, for the teleop log
+    private double maxPinpointMs, maxPositionMs, maxAimMs, maxLimelightMs, maxSlipMs, maxFilterMs;
+    // RT or LT held with a known field position, so the robot turns to the shot heading
+    private boolean lastAiming = false;
+    public boolean isAiming() { return lastAiming; }
+    public void takeSectionMaxMs(double[] out) {
+        out[0] = maxPinpointMs;
+        out[1] = maxPositionMs;
+        out[2] = maxAimMs;
+        if (out.length >= 6) {
+            out[3] = maxLimelightMs;
+            out[4] = maxSlipMs;
+            out[5] = maxFilterMs;
+        }
+        maxPinpointMs = maxPositionMs = maxAimMs = maxLimelightMs = maxSlipMs = maxFilterMs = 0;
+    }
+
+    // This loop's values, for StrafeShootTest's log
+    public KalmanPositionFilter.FieldPosition getLastPosition() { return lastPosition; }
+    // True if this loop solved a new Limelight frame, then getLastLimelightPose() is its pose (null if it had none)
+    public boolean isLimelightSolved() { return limelightSolved; }
+    public Pose getLastLimelightPose() { return lastLimelightPose; }
+    public double getLimelightTagDistance() { return limelightPosition != null ? limelightPosition.lastTagDistanceInches : Double.NaN; }
+    public boolean isLimelightSingleTag() { return limelightPosition == null || limelightPosition.lastSingleTag; }
+    // Last finite Pinpoint reading as given to the filter (mm, mm, radians)
+    public double getPinpointXMm() { return pinpointX; }
+    public double getPinpointYMm() { return pinpointY; }
+    public double getPinpointHeading() { return pinpointHeading; }
+    public double getPositionSigma() { return positionFilter.getPositionSigma(); }
+    // For the teleop log row: {results, frames with tags solved, poses used, most tags in a frame}, why the last solved
+    // frame wasn't used ("" = none was turned down), then starts over
+    public String takeLimelightRow(int[] out) {
+        out[0] = rowResults;
+        out[1] = rowFrames;
+        out[2] = rowUsed;
+        out[3] = rowMaxTags;
+        String why = rowWhy;
+        rowResults = rowFrames = rowUsed = rowMaxTags = 0;
+        rowWhy = "";
+        return why;
+    }
+    public boolean isLimelightConnected() { return limelight != null && limelight.isConnected(); }
+    public int getLimelightPipeline() { return limelight != null ? limelight.getResultPipeline() : -1; }
+    public String getLimelightStatus() { return limelightStatus; }
+
+    // KalmanPositionFilter.LIMELIGHT_NONE, _USED, _REJECTED or _RESET for this loop's pose
+    public int getLimelightResult() { return positionFilter.getLastLimelightResult(); }
+    // Shot heading minus robot heading, radians
+    public double getHeadingError() { return lastHeadingError; }
+    public double getVelX() { return velX; }
+    public double getVelY() { return velY; }
+    public double getTurnRate() { return turnRate; }
+    // True once on the strafe line and going back and forth
+    public boolean isStrafing() { return strafeStage == StrafeStage.STRAFE; }
+    public int getShotsCounted() { return lastShots; }
+    // ShotCounter dips that didn't count since the last call: {slow sags, under CONFIRM_AMPS, highest amps in those}
+    public void takeShotCounterRejects(double[] out) { shotCounter.takeRejected(out); }
 
     // Shown on the Modes line
     protected String getRPMModeName() {
         return automaticRPM ? "auto" : "fixed";
     }
 
-    // g2 dpad up = fixed RPM, down = automatic RPM. ShootTestButtonMap replaces this
+    // Fixed or automatic RPM, set with g2's right stick in readG2Buttons(). ShootTestButtonMap replaces this
     protected double getShooterRPM() {
-        if (g2.dpadUpWasPressed()) {
-            automaticRPM = false;
-        }
-        if (g2.dpadDownWasPressed()) {
-            automaticRPM = true;
-        }
         boolean shotValid = shot != null && shot.valid;
         return automaticRPM && shotValid ? shot.rpm : FIXED_RPM;
     }
@@ -550,23 +1139,39 @@ public class WorkingBotButtonMap extends PinpointBM {
         return ballCounter.getCount();
     }
 
-    // Runs the ball detectors on this loop's readings (from last loop's powers) and updates the count
-    private void updateBallCount(double requestedIntake, double targetRPM, double transferPower) {
+    // Counts shots on this loop's readings and updates the count. Balls in only come from g2's buttons
+    private void updateBallCount(double targetRPM, double transferPower) {
         double now = System.nanoTime() / 1e9;
-        boolean reversing = robot.intakeJamGuard != null && robot.intakeJamGuard.isReversing();
-        boolean ballEntered = intakeBallDetector.update(lastIntakePower, robot.getIntakeVelocity(), reversing, now);
         int ballsShot = 0;
         if (COUNT_SHOTS) {
             // Only while the transfer feeds forward, atSpeed false also keeps the next dip from counting
-            boolean feeding = transferPower > 0 && !robot.isShooterRamping();
+            if (transferPower > 0) {
+                lastFeedTime = now;
+            }
+            boolean feeding = now - lastFeedTime <= COUNT_AFTER_FEED_SECONDS && !robot.isShooterRamping();
             shotCounter.update(robot.getShootRPM(), targetRPM, now, feeding);
             int shots = shotCounter.getShots();
             ballsShot = shots - lastShots;
             lastShots = shots;
         }
-        ballCounter.update(requestedIntake > INTAKE_HELD_POWER, ballEntered, ballsShot, ballCountButtonsEnabled());
-        telemetry.addData("Balls", "%d%s%s", ballCounter.getCount(), ballCounter.isCapRemoved() ? " (no limit)" : "",
-                ballCounter.isIntakeLocked() ? ", FULL, intake stopped (let go of intake to run it)" : "");
+        if (ballsShot > 0) {
+            // Every detected shot is recorded, even when the ball count is already 0 (it can't go lower)
+            double t = Double.isNaN(logClock) ? now : logClock;
+            tagEvents.append(String.format(Locale.US, "%.3f,shot,rpm %.0f target %.0f,%d,%d\n", t, robot.getShootRPM(),
+                    targetRPM, lastShots, ballCounter.getCount()));
+        }
+        boolean buttons = ballCountButtonsEnabled();
+        ballCounter.update(ballsShot, buttons && g2PlusOne, buttons && g2Full, buttons && g2Empty);
+        telemetry.addData("Balls", "%d%s, shots counted %d", ballCounter.getCount(),
+                ballCounter.isCapRemoved() ? " (no limit)" : "", lastShots);
+        if (tagShots) {
+            if (pendingDirection != 0) {
+                telemetry.addData("Tag", "%s ... x a little / y rim-4 in / b 4-8 in / a 8+ in",
+                        directionName(pendingDirection));
+            } else if (tagCount > 0) {
+                telemetry.addData("Last tag", "%d: %s", tagCount, lastTagText);
+            }
+        }
     }
 
     // {shooter RPM, intake power, transfer power, flower (1 = down)}, call after getPowers(), refills the same array
@@ -576,34 +1181,196 @@ public class WorkingBotButtonMap extends PinpointBM {
         vals[3] = 0;
         vals[0] = getShooterRPM();
 
-        // g1 right bumper shoots: transfer plus intake to push the balls through
-        boolean shooting = g1.right_bumper;
+        // In auto shoot mode RT / LT shoot once ready (transfer plus intake to push the balls through), unless g2
+        // holds left bumper. The tests shoot with isShootHeld()
+        boolean autoMode = autoShootMode && isAutoShootAllowed();
+        autoFeeding = autoMode && !g2.left_bumper && isAutoShootReady(vals[0]);
+        boolean shooting = isShootHeld() || autoFeeding;
+        if (debugTelemetry && Double.isFinite(shootCheck.simGap)) {
+            telemetry.addData("Auto shoot", "ball now %.1f in, needs %.1f (best %.1f), rpm at release %.0f%s",
+                    shootCheck.simGap, shootCheck.neededGap, shot.clearance, shootCheck.releaseRPM,
+                    autoFeeding ? ", FEEDING" : "");
+        }
+        if (shootCheck.noShotBlocked) {
+            // Shown in matches too: the driver should move, the robot won't shoot from here
+            telemetry.addData("Auto shoot", "NO SHOT from here (model gap %.1f in), move", shot.clearance);
+        }
 
-        // g2's bumpers win over g1's shoot button
-        if (g2.left_bumper) {
-            vals[2] = -0.7;
+        // g2: a = transfer back, then left bumper = hold (no shooting), then right bumper = shoot
+        if (g2.a && !transferBackBlocked) {
+            vals[2] = -SHOOT_TRANSFER_POWER;
+            shooting = false;
+        } else if (g2.left_bumper) {
+            shooting = false;
         } else if (g2.right_bumper) {
-            vals[2] = 0.7;
+            vals[2] = SHOOT_TRANSFER_POWER;
         } else if (shooting) {
             vals[2] = SHOOT_TRANSFER_POWER;
         }
 
-        double requestedIntake = getIntakePower();
-        updateBallCount(requestedIntake, vals[0], vals[2]);
-        // Full from intaking: intaking stops, outtaking still works
-        vals[1] = ballCounter.isIntakeLocked() && requestedIntake > 0 ? 0 : requestedIntake;
-        // Balls pushed through by the shoot button aren't new balls, so only g2's intaking is watched
-        lastIntakePower = vals[1];
+        updateBallCount(vals[0], vals[2]);
+        // Low intake power while g2 holds right bumper or g1 holds either trigger
+        boolean slowIntake = g2.right_bumper
+                || g1.right_trigger > TRIGGER_PRESSED || g1.left_trigger > TRIGGER_PRESSED;
+        vals[1] = getFixedIntakePower(slowIntake);
         if (vals[1] == 0 && shooting) {
             vals[1] = SHOOT_INTAKE_POWER;
         }
         // Hold x to lower the flower
-        if (g2.x) {
+        if (isFlowerHeld()) {
             vals[3] = 1;
         }
         return vals;
     }
 
-    // g2's intake power sent last loop, the intake speed read this loop comes from it
-    private double lastIntakePower = 0;
+    // g2 triggers, fixed powers instead of scaling with how far they're pressed. Right trigger wins over left
+    private double getFixedIntakePower(boolean slow) {
+        if (g2.right_trigger > INTAKE_TRIGGER_PRESSED) {
+            return slow ? INTAKE_WITH_TRANSFER_POWER : INTAKE_POWER;
+        }
+        if (g2.left_trigger > INTAKE_TRIGGER_PRESSED) {
+            return g2.left_trigger >= OUTTAKE_FULL_TRIGGER ? OUTTAKE_FULL_POWER : OUTTAKE_LIGHT_POWER;
+        }
+        return 0;
+    }
+
+    // g2 x, unless this press of x ended a shot tag. The shooting tests use x to tag balls, so they turn it off
+    protected boolean isFlowerHeld() {
+        return g2.x && !flowerBlocked;
+    }
+
+    // ---------------- g2 buttons and shot tags ----------------
+    // A dpad direction waits this long for x / y / b / a before it's dropped, seconds
+    public static double TAG_TIMEOUT = 3;
+    // g2 right stick past this far up = fixed RPM, down = automatic RPM
+    // (sticks read -1 to 1 per axis; a full push at 45 deg reads about 0.7, so 0.7 still counts it)
+    public static double RPM_STICK = 0.7;
+    // g2 left stick past this far left = tag "in". It has to come back past STICK_REARM before it counts again
+    public static double IN_STICK = 0.7;
+    public static double STICK_REARM = 0.5;
+    private boolean inStickDown = false;
+    // True (non-match teleops) = g2 dpad starts a shot tag, then x / y / b / a give how far off it was instead of
+    // their normal use. Every press is logged in getTagEvents()
+    public boolean tagShots = false;
+    private static final String[] G2_BUTTONS = {"dpad_up", "dpad_down", "dpad_left", "dpad_right", "x", "y", "b", "a"};
+    private static final String[] TAG_SIZES = {"a little (in)", "rim to 4 in", "4-8 in", "8+ in"};
+    private final boolean[] g2Last = new boolean[G2_BUTTONS.length];
+    // This loop's normal presses (not used for a tag)
+    private boolean g2PlusOne, g2Full, g2Empty;
+    // x ended a tag: the flower stays up until x is let go
+    private boolean flowerBlocked = false;
+    // Same for a and the transfer back
+    private boolean transferBackBlocked = false;
+    // g2 right stick click last loop, for the shoot mode switch
+    private boolean modeButtonLast = false;
+    private int pendingDirection = 0;
+    private double pendingSince = 0;
+    private int tagCount = 0;
+    private String lastTagText = "";
+    private double logClock = Double.NaN;
+    private final StringBuilder tagEvents = new StringBuilder("time_s,kind,what,shots_counted,balls\n");
+
+    // Time for the tag log, seconds (the teleop log's clock). Without it, time since the op mode started
+    public void setLogClock(double seconds) { logClock = seconds; }
+    public String getTagEvents() { return tagEvents.toString(); }
+    public int getTagCount() { return tagCount; }
+
+    // Reads g2's dpad and x / y / b / a once a loop with its own press detection (the SDK's ...WasPressed() keeps a
+    // press until it's read, so a press used for a tag would still fire later). Dpad only starts a tag now
+    private void readG2Buttons() {
+        double now = Double.isNaN(logClock) ? System.nanoTime() / 1e9 : logClock;
+        boolean[] b = {g2.dpad_up, g2.dpad_down, g2.dpad_left, g2.dpad_right, g2.x, g2.y, g2.b, g2.a};
+        g2PlusOne = g2Full = g2Empty = false;
+        for (int i = 0; i < b.length; i++) {
+            boolean pressed = b[i] && !g2Last[i];
+            if (tagShots && b[i] != g2Last[i]) {
+                tagEvents.append(String.format(Locale.US, "%.3f,%s,%s,%d,%d\n", now, pressed ? "press" : "release",
+                        G2_BUTTONS[i], lastShots, ballCounter.getCount()));
+            }
+            g2Last[i] = b[i];
+            if (!pressed) {
+                continue;
+            }
+            if (i < 4) {
+                if (tagShots) {
+                    pendingDirection |= 1 << i;
+                    pendingSince = now;
+                }
+            } else if (tagShots && pendingDirection != 0) {
+                // Ends the tag, not its normal use. No commas, it goes in a CSV column
+                String text = directionName(pendingDirection) + " - " + TAG_SIZES[i - 4];
+                tagCount++;
+                lastTagText = text;
+                tagEvents.append(String.format(Locale.US, "%.3f,tag,%s,%d,%d\n", now, text, lastShots,
+                        ballCounter.getCount()));
+                pendingDirection = 0;
+                if (i == 4) {
+                    flowerBlocked = true;
+                } else if (i == 7) {
+                    transferBackBlocked = true;
+                }
+            } else if (i == 5) {
+                g2PlusOne = true;
+            } else if (i == 6) {
+                g2Full = true;
+            }
+        }
+        if (pendingDirection != 0 && now - pendingSince > TAG_TIMEOUT) {
+            tagEvents.append(String.format(Locale.US, "%.3f,timeout,%s,%d,%d\n", now, directionName(pendingDirection),
+                    lastShots, ballCounter.getCount()));
+            pendingDirection = 0;
+        }
+        if (!g2.x) {
+            flowerBlocked = false;
+        }
+        if (!g2.a) {
+            transferBackBlocked = false;
+        }
+        // Right stick click switches between auto shoot and normal shoot
+        if (g2.right_stick_button && !modeButtonLast) {
+            autoShootMode = !autoShootMode;
+        }
+        modeButtonLast = g2.right_stick_button;
+        // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake)
+        if (!inStickDown && g2.left_stick_x < -IN_STICK) {
+            inStickDown = true;
+            if (tagShots) {
+                tagEvents.append(String.format(Locale.US, "%.3f,press,stick_left,%d,%d\n", now, lastShots,
+                        ballCounter.getCount()));
+                tagCount++;
+                lastTagText = "in";
+                tagEvents.append(String.format(Locale.US, "%.3f,tag,in%s,%d,%d\n", now,
+                        pendingDirection != 0 ? " (dropped " + directionName(pendingDirection) + ")" : "",
+                        lastShots, ballCounter.getCount()));
+                pendingDirection = 0;
+            }
+        } else if (inStickDown && g2.left_stick_x > -STICK_REARM) {
+            inStickDown = false;
+            if (tagShots) {
+                tagEvents.append(String.format(Locale.US, "%.3f,release,stick_left,%d,%d\n", now, lastShots,
+                        ballCounter.getCount()));
+            }
+        }
+        // Left stick click sets the ball count to 0
+        if (g2.left_stick_button && !emptyButtonLast) {
+            g2Empty = true;
+        }
+        emptyButtonLast = g2.left_stick_button;
+        // Stick up is negative
+        if (g2.right_stick_y < -RPM_STICK) {
+            automaticRPM = false;
+        } else if (g2.right_stick_y > RPM_STICK) {
+            automaticRPM = true;
+        }
+    }
+
+    // long / short then left / right, joined with spaces
+    private static String directionName(int bits) {
+        StringBuilder s = new StringBuilder();
+        if ((bits & 1) != 0) s.append("long ");
+        if ((bits & 2) != 0) s.append("short ");
+        if ((bits & 4) != 0) s.append("left ");
+        if ((bits & 8) != 0) s.append("right ");
+        return s.toString().trim();
+    }
 }

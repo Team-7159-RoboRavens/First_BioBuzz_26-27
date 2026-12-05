@@ -1,0 +1,438 @@
+package org.firstinspires.ftc.teamcode.Shooter;
+
+// Flies the ball (gravity, drag, backspin lift) into the CELL opening and picks the RPM and shooter heading that keep the
+// ball farthest from every edge of the opening: the bottom lip, the sides and the peaked top. Works while moving, the
+// robot's speed is added to the ball. Opening shape from the official field CAD, for the raised CELL on the robot's side.
+// Works in a frame where our HIVE is at +x and the robot is on the +y side, other cases are mirrored into it.
+public class ShotClearanceModel {
+    // ---------------- Tuning: ball flight (fitted to the RPM table 2026-11-28, refit 2026-11-30) ----------------
+    // Ball speed leaving the shooter for each RPM, in/s, and its angle up from flat
+    // Refit from 17 standing teleop shots at 37-65 in (2026-11-30): at 1.15 / DRAG 0.00122 the model aimed every shot
+    // 7 in above the lip, but they went in at the top center (37-50 in) or hit the top bar (54-65 in). Fitting speed
+    // and drag to that put the logged shots within 0.6 in rms of what was watched, and cut the model's RPM 5-11.
+    // 2026-12-04 teleop: 11 tagged standing shots at 38 and 49 in all hit the bottom bar or just over / under it.
+    // Alone they fit 1.118, but that gives the old settings' RPM, which went 11 in over the lip on 2026-11-30. Between
+    // the two days (lip ~181 / top ~190 RPM at 38 in, ~192 / ~200 at 49 in): 1.14 aims 186 / 195, about +3 RPM.
+    // 2026-12-04 second run at 1.14: shots at 185-191 RPM, 38-44 in, went in or just over the lip (4 tagged "a little
+    // short", 5 "in" at the same RPM), still a little low. 1.13: +1.6 RPM at 38-42 in, +1.8 at 49 in
+    public static double BALL_SPEED_PER_RPM = 1.13;
+    public static double LAUNCH_ANGLE_DEG = 72;
+    // Air drag, 1/in: 0.00122 is a 2.8 in, 0.055 lb ball with a drag coefficient of 0.5. The refit gave 0.00037: far
+    // shots carried further than that drag allows
+    public static double DRAG = 0.00037;
+    // Backspin lift, 1/in, pushes up across the ball's path. 0 turns it off
+    public static double LIFT = 0.0008;
+    // Height the ball leaves the shooter, inches off the floor (ball center at the hood's end, robot CAD)
+    public static double SHOOTER_HEIGHT = 171.4 / 25.4;
+    public static double BALL_RADIUS = 1.4;
+
+    // ---------------- Opening shape (field CAD, inches) ----------------
+    // The CELL leans back this many degrees: its opening faces the robot's side and up by this much
+    public static double CELL_TILT_DEG = 30;
+    // Inner edge of the opening rim, across (u, from the HIVE's middle) and up the opening face (v):
+    // flat bottom, straight sides and a peaked top. v = -y sin(tilt) + z cos(tilt), field center origin
+    public static double[] OPENING_U = {-10, -10, 10, 10, 0};
+    public static double[] OPENING_V = {44.44, 36.67, 36.67, 44.44, 50.84};
+    // Depth along the CELL (a = y cos(tilt) + z sin(tilt)): front of the rim, back of the rim, back wall
+    public static double RIM_FRONT = 43.43;
+    public static double RIM_BACK = 41.43;
+    public static double CELL_BACK = 31.41;
+    // HIVE middle from the field center along x (blue +x)
+    public static double HIVE_X = 12.76;
+
+    // ---------------- Tuning: search ----------------
+    // RPM and heading searched around the table RPM and the plain aim, the first loop or after a bad result.
+    // Wide so fast moving shots can use whatever RPM the physics needs
+    public static double RPM_SEARCH = 40;
+    public static double YAW_SEARCH_DEG = 9;
+    // Grid spacing of that first search, then RPM and heading are solved together from its best point
+    public static double RPM_GRID = 8;
+    public static double YAW_GRID_DEG = 3;
+    // Solved this closely, RPM and degrees. Were 0.15 / 0.06, much finer than the flywheel (+-3 RPM) or the turn can
+    // hold. Replay of 2101 logged loops (2026-11-30): simulated shots per loop 35 -> 25, answers moved 0.26 RPM and
+    // 0.12 deg on average, average gap to the rim 2.19 -> 2.17 in
+    public static double RPM_TOLERANCE = 0.5;
+    public static double YAW_TOLERANCE_DEG = 0.2;
+    // Most simulated shots per loop when starting from the last answer, and when starting over
+    public static int MAX_WARM_SHOTS = 40;
+    public static int MAX_COLD_SHOTS = 70;
+    // Simulation step, seconds. The closest pass to each edge is found between steps, so this can stay coarse
+    public static double SIM_DT = 0.012;
+    // The search keeps the ball away from every edge, not only the closest one: gaps much bigger than this many inches
+    // count less. Smaller = only the closest edge matters
+    public static double EDGE_SOFTNESS = 0.75;
+    // The search wants this many inches more room above the bottom lip than from the other edges. A ball that clips the
+    // top edge usually still goes in, one that clips the lip falls short, so this leans shots a little harder. 0 = same
+    public static double LIP_MARGIN = 0.1;
+
+    public static class Result {
+        public boolean valid;
+        public double rpm;
+        // Field heading the ball should leave at, radians (Pedro frame)
+        public double yaw;
+        // Smallest gap between the ball and the opening's edge, inches (negative = misses by about that much)
+        public double clearance;
+        // Shots simulated for this answer
+        public int shots;
+    }
+
+    // Closest the ball came to each edge of the opening on the last simulated shot, inches, and the last two samples
+    private static double[] edgeGap = new double[8];
+    private static double[] gapBack1 = new double[8];
+    private static double[] gapBack2 = new double[8];
+
+    // Kept between calls so each loop starts from the last answer, as an offset from the table RPM and plain aim
+    private static boolean haveLast = false;
+    private static double lastRpmOffset, lastYawOffset;
+    private static boolean lastRed, lastSide;
+
+    // Simulation inputs for this solve, in the mirrored frame
+    private static double px, py, pz, rvx, rvy;
+    private static double tiltSin, tiltCos, launchSin, launchCos;
+    private static int shots;
+
+    // Search triangle: 3 points of (RPM, heading in YAW_UNIT_DEG steps) and their scores
+    private static final double[][] simplex = new double[3][2];
+    private static final double[] simplexScore = new double[3];
+    // One degree of heading moves the ball about as much as 1 / 0.7 RPM, so the search steps both alike
+    private static final double YAW_UNIT_DEG = 0.7;
+
+    // Next solve starts over instead of from the last answer (after solves somewhere else, like building a table)
+    public static void forget() {
+        haveLast = false;
+    }
+
+    // (x, y) = shooter when the ball leaves, Pedro inches. (vx, vy) = its field speed then, in/s, robot speed plus turning.
+    // rpmGuess and yawGuess = table RPM and plain aim heading (radians) to search around
+    public static Result solve(double x, double y, double vx, double vy,
+                               double rpmGuess, double yawGuess, boolean red) {
+        return solve(x, y, vx, vy, rpmGuess, yawGuess, red, RPM_SEARCH);
+    }
+
+    // rpmSearch = how far either side of rpmGuess the first grid looks, RPM. Smaller when rpmGuess is already the
+    // model's own RPM (from ShotCalculator's model table), so starting over takes fewer simulated shots
+    public static Result solve(double x, double y, double vx, double vy,
+                               double rpmGuess, double yawGuess, boolean red, double rpmSearch) {
+        // Mirror so our HIVE is at +x and the robot is on +y
+        double sx = red ? -1 : 1;
+        boolean plusSide = y >= 72;
+        double sy = plusSide ? 1 : -1;
+        setFrame(x, y, vx, vy, red);
+        double guessYaw = Math.atan2(Math.sin(yawGuess) * sy, Math.cos(yawGuess) * sx);
+        shots = 0;
+
+        // Heading is searched in YAW_UNIT_DEG steps from the plain aim
+        double yawUnit = Math.toRadians(YAW_UNIT_DEG);
+        boolean warm = haveLast && lastRed == red && lastSide == plusSide;
+        if (warm) {
+            solveBoth(rpmGuess + lastRpmOffset, lastYawOffset / yawUnit, 1, guessYaw, yawUnit, MAX_WARM_SHOTS);
+        } else {
+            // Coarse grid of RPM and heading, then both solved together from its best point
+            double rpm = rpmGuess, yawSteps = 0, best = -1e9;
+            double yawRange = YAW_SEARCH_DEG / YAW_UNIT_DEG, yawGrid = YAW_GRID_DEG / YAW_UNIT_DEG;
+            for (double r = rpmGuess - rpmSearch; r <= rpmGuess + rpmSearch + 1e-9; r += RPM_GRID) {
+                for (double w = -yawRange; w <= yawRange + 1e-9; w += yawGrid) {
+                    double c = score(r, guessYaw + w * yawUnit);
+                    if (c > best) { best = c; rpm = r; yawSteps = w; }
+                }
+            }
+            solveBoth(rpm, yawSteps, RPM_GRID / 2, guessYaw, yawUnit, shots + MAX_COLD_SHOTS);
+        }
+        double rpm = simplex[0][0];
+        double yawSteps = simplex[0][1];
+        double yaw = guessYaw + yawSteps * yawUnit;
+        Result result = new Result();
+        result.clearance = clearance(rpm, yaw);
+        result.valid = result.clearance > 0;
+        result.rpm = rpm;
+        result.shots = shots;
+        // Back to the field frame
+        result.yaw = Math.atan2(Math.sin(yaw) * sy, Math.cos(yaw) * sx);
+        // Start over next time if it found no shot or wandered far from the guess
+        haveLast = result.valid && Math.abs(rpm - rpmGuess) < 2 * RPM_SEARCH
+                && Math.abs(yawSteps * YAW_UNIT_DEG) < 2 * YAW_SEARCH_DEG;
+        lastRpmOffset = rpm - rpmGuess;
+        lastYawOffset = yawSteps * yawUnit;
+        lastRed = red;
+        lastSide = plusSide;
+        return result;
+    }
+
+    // One shot at exactly this RPM and field heading (radians, Pedro frame), no search: the gap to the closest edge,
+    // inches (negative = misses by about that much). Same (x, y, vx, vy) as solve(). Doesn't change solve()'s last answer
+    public static double check(double x, double y, double vx, double vy, double rpm, double yaw, boolean red) {
+        double sx = red ? -1 : 1;
+        double sy = y >= 72 ? 1 : -1;
+        setFrame(x, y, vx, vy, red);
+        return clearance(rpm, Math.atan2(Math.sin(yaw) * sy, Math.cos(yaw) * sx));
+    }
+
+    // Simulation inputs in the mirrored frame (our HIVE at +x, robot on +y)
+    private static void setFrame(double x, double y, double vx, double vy, boolean red) {
+        double sx = red ? -1 : 1;
+        double sy = y >= 72 ? 1 : -1;
+        px = (x - 72) * sx;
+        py = (y - 72) * sy;
+        pz = SHOOTER_HEIGHT;
+        rvx = vx * sx;
+        rvy = vy * sy;
+        tiltSin = Math.sin(Math.toRadians(CELL_TILT_DEG));
+        tiltCos = Math.cos(Math.toRadians(CELL_TILT_DEG));
+        launchSin = Math.sin(Math.toRadians(LAUNCH_ANGLE_DEG));
+        launchCos = Math.cos(Math.toRadians(LAUNCH_ANGLE_DEG));
+    }
+
+    // Nelder-Mead on RPM and heading together, from a triangle this many RPM (and heading steps) across.
+    // The best point ends up in simplex[0]
+    private static void solveBoth(double rpm, double yawSteps, double size, double guessYaw, double yawUnit,
+                                  int maxShots) {
+        double[][] p = simplex;
+        double[] f = simplexScore;
+        p[0][0] = rpm; p[0][1] = yawSteps;
+        p[1][0] = rpm + size; p[1][1] = yawSteps;
+        p[2][0] = rpm; p[2][1] = yawSteps + size;
+        for (int i = 0; i < 3; i++) {
+            f[i] = score(p[i][0], guessYaw + p[i][1] * yawUnit);
+        }
+        double tolR = RPM_TOLERANCE, tolW = YAW_TOLERANCE_DEG / YAW_UNIT_DEG;
+        while (shots < maxShots) {
+            sortSimplex();
+            double spreadR = Math.max(Math.abs(p[1][0] - p[0][0]), Math.abs(p[2][0] - p[0][0]));
+            double spreadW = Math.max(Math.abs(p[1][1] - p[0][1]), Math.abs(p[2][1] - p[0][1]));
+            if (spreadR < tolR && spreadW < tolW) {
+                break;
+            }
+            // Mirror the worst point through the middle of the other two
+            double cr = (p[0][0] + p[1][0]) / 2, cw = (p[0][1] + p[1][1]) / 2;
+            double rr = 2 * cr - p[2][0], rw = 2 * cw - p[2][1];
+            double fr = score(rr, guessYaw + rw * yawUnit);
+            if (fr > f[0]) {
+                // Better than the best, try going twice as far
+                double er = 3 * cr - 2 * p[2][0], ew = 3 * cw - 2 * p[2][1];
+                double fe = score(er, guessYaw + ew * yawUnit);
+                if (fe > fr) { set(2, er, ew, fe); } else { set(2, rr, rw, fr); }
+            } else if (fr > f[1]) {
+                set(2, rr, rw, fr);
+            } else {
+                // Pull in: halfway to the mirrored point if it beat the worst, otherwise halfway to the worst
+                boolean outside = fr > f[2];
+                double kr = outside ? (cr + rr) / 2 : (cr + p[2][0]) / 2;
+                double kw = outside ? (cw + rw) / 2 : (cw + p[2][1]) / 2;
+                double fk = score(kr, guessYaw + kw * yawUnit);
+                if (fk > (outside ? fr : f[2])) {
+                    set(2, kr, kw, fk);
+                } else {
+                    // Shrink toward the best point
+                    for (int i = 1; i < 3; i++) {
+                        p[i][0] = (p[i][0] + p[0][0]) / 2;
+                        p[i][1] = (p[i][1] + p[0][1]) / 2;
+                        f[i] = score(p[i][0], guessYaw + p[i][1] * yawUnit);
+                    }
+                }
+            }
+        }
+        sortSimplex();
+    }
+
+    private static void set(int i, double r, double w, double score) {
+        simplex[i][0] = r;
+        simplex[i][1] = w;
+        simplexScore[i] = score;
+    }
+
+    // Best first
+    private static void sortSimplex() {
+        for (int i = 0; i < 2; i++) {
+            for (int j = 0; j < 2 - i; j++) {
+                if (simplexScore[j + 1] > simplexScore[j]) {
+                    double t = simplexScore[j]; simplexScore[j] = simplexScore[j + 1]; simplexScore[j + 1] = t;
+                    double[] q = simplex[j]; simplex[j] = simplex[j + 1]; simplex[j + 1] = q;
+                }
+            }
+        }
+    }
+
+    // Clearance for one shot in the mirrored frame, inches: > 0 went in with this gap to the rim, < 0 missed
+    public static double clearance(double rpm, double yaw) {
+        return fly(rpm, yaw, false);
+    }
+
+    // What the search maximizes: the gap to the closest edge, plus a little for the others
+    private static double score(double rpm, double yaw) {
+        shots++;
+        return fly(rpm, yaw, true);
+    }
+
+    // Gravity, air drag and backspin lift for this ball velocity, into accel
+    private static final double[] accel = new double[3];
+    private static void acceleration(double vx, double vy, double vz) {
+        double sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
+        double hs = Math.sqrt(vx * vx + vy * vy);
+        double ax = -DRAG * sp * vx;
+        double ay = -DRAG * sp * vy;
+        double az = -DRAG * sp * vz - 386.09;
+        if (LIFT != 0 && hs > 1e-6) {
+            double k = LIFT * sp;
+            ax -= k * vz * vx / hs;
+            ay -= k * vz * vy / hs;
+            az += k * hs;
+        }
+        accel[0] = ax;
+        accel[1] = ay;
+        accel[2] = az;
+    }
+
+    private static double fly(double rpm, double yaw, boolean soft) {
+        double speed = BALL_SPEED_PER_RPM * rpm;
+        double flat = speed * launchCos;
+        double vx = flat * Math.cos(yaw) + rvx;
+        double vy = flat * Math.sin(yaw) + rvy;
+        double vz = speed * launchSin;
+        double x = px, y = py, z = pz;
+        double dt = SIM_DT;
+        int edges = Math.min(OPENING_U.length, OPENING_V.length);
+        if (edgeGap.length < edges) {
+            edgeGap = new double[edges];
+            gapBack1 = new double[edges];
+            gapBack2 = new double[edges];
+        }
+        for (int i = 0; i < edges; i++) {
+            edgeGap[i] = 1e9;
+            gapBack1[i] = 1e9;
+            gapBack2[i] = 1e9;
+        }
+        double near = 1e9;
+        boolean entered = false;
+        double prevA = y * tiltCos + z * tiltSin;
+        double prevU = x - HIVE_X, prevV = -y * tiltSin + z * tiltCos;
+        for (double t = 0; t < 1.5; t += dt) {
+            // Midpoint step: the speed halfway through the step sets both the move and the change in speed
+            acceleration(vx, vy, vz);
+            double mx = vx + accel[0] * dt / 2, my = vy + accel[1] * dt / 2, mz = vz + accel[2] * dt / 2;
+            acceleration(mx, my, mz);
+            x += mx * dt; y += my * dt; z += mz * dt;
+            vx += accel[0] * dt; vy += accel[1] * dt; vz += accel[2] * dt;
+            double u = x - HIVE_X;
+            double v = -y * tiltSin + z * tiltCos;
+            double a = y * tiltCos + z * tiltSin;
+            // Gap to the rim (a short tube of the opening's shape from RIM_BACK to RIM_FRONT)
+            double da = Math.max(0, Math.max(a - RIM_FRONT, RIM_BACK - a));
+            for (int i = 0; i < edges && (da < 10 || gapBack1[i] < 1e8); i++) {
+                double gap = 1e9;
+                if (da < 10) {
+                    double e = segmentDistance(u, v, i);
+                    gap = Math.sqrt(e * e + da * da) - BALL_RADIUS;
+                }
+                if (gap < edgeGap[i]) {
+                    edgeGap[i] = gap;
+                }
+                // The closest pass is usually between two steps: fit a parabola through the last three gaps
+                double g1 = gapBack1[i], g2 = gapBack2[i];
+                if (g1 < g2 && g1 <= gap && g2 < 1e8 && gap < 1e8) {
+                    double curve = g2 - 2 * g1 + gap;
+                    if (curve > 1e-9) {
+                        double low = g1 - (g2 - gap) * (g2 - gap) / (8 * curve);
+                        if (low < edgeGap[i]) {
+                            edgeGap[i] = low;
+                        }
+                    }
+                }
+                gapBack2[i] = g1;
+                gapBack1[i] = gap;
+            }
+            if (!entered) {
+                if (prevA >= RIM_FRONT && a < RIM_FRONT) {
+                    // Where it crossed the front of the rim
+                    double f = (prevA - RIM_FRONT) / (prevA - a);
+                    double cu = prevU + (u - prevU) * f, cv = prevV + (v - prevV) * f;
+                    if (!inside(cu, cv)) {
+                        return -edgeDistance(cu, cv) - BALL_RADIUS;
+                    }
+                    entered = true;
+                } else if (a > CELL_BACK - BALL_RADIUS && a < RIM_FRONT
+                        && (inside(u, v) || edgeDistance(u, v) < 0.5 + BALL_RADIUS)) {
+                    // Ran into the CELL from behind or below the opening
+                    return -BALL_RADIUS - 1;
+                }
+                double out = inside(u, v) ? 0 : edgeDistance(u, v);
+                double ahead = Math.max(0, a - RIM_FRONT);
+                near = Math.min(near, Math.sqrt(out * out + ahead * ahead));
+                if (vz < 0 && z < 30) {
+                    return -near - BALL_RADIUS;
+                }
+            } else if (a < RIM_BACK - BALL_RADIUS - 0.5) {
+                return inScore(edges, soft);
+            }
+            prevA = a;
+            prevU = u;
+            prevV = v;
+        }
+        return entered ? inScore(edges, soft) : -near - BALL_RADIUS;
+    }
+
+    // Gap to the closest edge, or with soft (the search) a smooth minimum that also rewards room from the other edges
+    // and counts the bottom lip LIP_MARGIN closer than it is
+    private static double inScore(int edges, boolean soft) {
+        double min = 1e9;
+        for (int i = 0; i < edges; i++) {
+            min = Math.min(min, edgeGap(i, soft));
+        }
+        if (!soft) {
+            return min;
+        }
+        double sum = 0;
+        for (int i = 0; i < edges; i++) {
+            sum += Math.exp(-(edgeGap(i, true) - min) / EDGE_SOFTNESS);
+        }
+        return min - EDGE_SOFTNESS * Math.log(sum);
+    }
+
+    private static double edgeGap(int i, boolean soft) {
+        return soft && isBottomEdge(i) ? edgeGap[i] - LIP_MARGIN : edgeGap[i];
+    }
+
+    // The bottom lip: the flat edge whose corners are both at the lowest v
+    private static boolean isBottomEdge(int i) {
+        int n = Math.min(OPENING_U.length, OPENING_V.length);
+        int j = (i + 1) % n;
+        double lowest = 1e9;
+        for (int k = 0; k < n; k++) {
+            lowest = Math.min(lowest, OPENING_V[k]);
+        }
+        return OPENING_V[i] <= lowest + 1e-6 && OPENING_V[j] <= lowest + 1e-6;
+    }
+
+    // Distance from (u, v) to the nearest edge of the opening outline
+    private static double edgeDistance(double u, double v) {
+        int n = Math.min(OPENING_U.length, OPENING_V.length);
+        double best = 1e9;
+        for (int i = 0; i < n; i++) {
+            best = Math.min(best, segmentDistance(u, v, i));
+        }
+        return best;
+    }
+
+    // Distance from (u, v) to edge i of the opening outline (corner i to corner i + 1)
+    private static double segmentDistance(double u, double v, int i) {
+        double[] pu = OPENING_U, pv = OPENING_V;
+        int j = (i + 1) % Math.min(pu.length, pv.length);
+        double dx = pu[j] - pu[i], dy = pv[j] - pv[i];
+        double len2 = dx * dx + dy * dy;
+        double t = len2 > 0 ? ((u - pu[i]) * dx + (v - pv[i]) * dy) / len2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        double ex = u - pu[i] - t * dx, ey = v - pv[i] - t * dy;
+        return Math.sqrt(ex * ex + ey * ey);
+    }
+
+    private static boolean inside(double u, double v) {
+        double[] pu = OPENING_U, pv = OPENING_V;
+        int n = Math.min(pu.length, pv.length);
+        boolean in = false;
+        for (int i = 0, j = n - 1; i < n; j = i++) {
+            if ((pv[i] > v) != (pv[j] > v) && u < (pu[j] - pu[i]) * (v - pv[i]) / (pv[j] - pv[i]) + pu[i]) {
+                in = !in;
+            }
+        }
+        return in;
+    }
+}

@@ -24,11 +24,13 @@ public abstract class calculatePosition {
 //    final double LIMELIGHT_PITCH = 45;
 //    final double LIMELIGHT_YAW = 0;
 
-    //working bot position
-    final double LIMELIGHT_OFFSET_X = 0.18175;
-    final double LIMELIGHT_OFFSET_Y = 0.07039;
-    // Height of the limelight lens above the floor, in meters
-    final double LIMELIGHT_HEIGHT = 0.23254;
+    //working bot position, from the robot CAD (2026-11-28). Here front is the Limelight / shooter end
+    // This is the camera's optical center, 0.04 in behind the middle of the glass (OV5647 sensor 0.18 in behind,
+    // 3.56 mm focal length from the 54.5 deg FOV), so 0.03 in back and 0.03 in down from the glass
+    final double LIMELIGHT_OFFSET_X = 0.1266;
+    final double LIMELIGHT_OFFSET_Y = 0.0245;
+    // Height of the limelight optical center above the floor, in meters
+    final double LIMELIGHT_HEIGHT = 0.2208;
 
     final double LIMELIGHT_PITCH = 45;
     final double LIMELIGHT_YAW = 0;
@@ -36,8 +38,9 @@ public abstract class calculatePosition {
     private final double LIMELIGHT_PITCH_COS = Math.cos(Math.toRadians(LIMELIGHT_PITCH));
     private final double LIMELIGHT_PITCH_SIN = Math.sin(Math.toRadians(LIMELIGHT_PITCH));
     private final double LIMELIGHT_YAW_RAD = Math.toRadians(LIMELIGHT_YAW);
-    final double shooter_offset_y = -0.07646;
-    final double shooter_offset_x = 0.21139;
+    // Ball center where it leaves the hood, robot CAD
+    final double shooter_offset_y = -0.0932;
+    final double shooter_offset_x = 0.1471;
     final boolean TARGET_SPACE_X_IS_VIEWER_RIGHT = true;
 
     public Limelight limelight;
@@ -141,8 +144,8 @@ public abstract class calculatePosition {
 
     // ---------------- Shooter aiming ----------------
 
-    // Field walls are 72in from the center of the field
-    final double FIELD_WALL = 72 * INCH;
+    // Field walls are 141.233 in apart, centered on the field center
+    final double FIELD_WALL = 141.233 / 2 * INCH;
     // Max robot size (18in). The shooting distance is measured with the robot's back flat on the wall, facing the
     // target, with the shooter on the front of the robot lined up with the center of the target
     final double MAX_ROBOT_SIZE = 18 * INCH;
@@ -222,15 +225,42 @@ public abstract class calculatePosition {
     private double[] clusterFieldY = new double[16];
     // {x, y, heading} from the last getExpectedCoordinate() call
     private final double[] expectedCoordinate = new double[3];
+    // From the last getPosition(): average camera to tag distance (inches) and whether it used one tag instead of a fit
+    public double lastTagDistanceInches = 0;
+    public boolean lastSingleTag = true;
+    // From the last getPosition(): true if the returned heading came from the tags, false if it is just knownHeading
+    public boolean lastHeadingFromTags = false;
+    // Robot heading (this field frame, radians) when the image was taken, from odometry. When set, getPosition() uses
+    // it for the position instead of the tags' own heading. NaN = work the heading out from the tags like before
+    public double knownHeading = Double.NaN;
+    // With knownHeading set, a frame whose tags say the heading is further off than this is thrown out (flipped solve)
+    public static double HEADING_CHECK_DEG = 12;
+    // From the last getPosition(), for the teleop log: tags in the frame, how many weren't HIVE ids (30-45), how many
+    // were dropped because their CELL looked like it was moving, and how many gave a camera height that was off
+    public int lastTagCount = 0, lastOtherIdTags = 0, lastMovingTags = 0, lastBadHeightTags = 0;
+    // The fail code of the last getPosition() ({0} to {3} below), -1 = it gave a position
+    public int lastFailCode = -1;
 
     //returns {x, y, heading} of the robot on the field (meters, meters, radians, heading is the shooter direction).
     //On failure returns a single element array with the fail type:
-    //{0} no results list, {1} no tags visible, {2} no visible tag gave a usable position
+    //{0} no results list, {1} no tags visible, {2} no visible tag gave a usable position,
+    //{3} the tags' heading disagreed with knownHeading
     public double[] getPosition(){
+        double[] position = solvePosition();
+        lastFailCode = position.length < 3 ? (int) position[0] : -1;
+        return position;
+    }
+
+    private double[] solvePosition(){
+        lastTagCount = 0;
+        lastOtherIdTags = 0;
+        lastMovingTags = 0;
+        lastBadHeightTags = 0;
         List<LLResultTypes.FiducialResult> limelightResults = limelight.getFiducialResults();
         if (limelightResults == null){
             return new double[]{0};
         }
+        lastTagCount = limelightResults.size();
         if (limelightResults.isEmpty()) {
             return new double[]{1};
         }
@@ -247,6 +277,7 @@ public abstract class calculatePosition {
         for (LLResultTypes.FiducialResult tag : limelightResults){
             int id = tag.getFiducialId();
             if (!isHiveTag(id)) {
+                lastOtherIdTags++;
                 continue;
             }
             int heightState = getTagHeightState(tag);
@@ -278,11 +309,31 @@ public abstract class calculatePosition {
             sumSin += Math.sin(expectedCoordinate[2]);
             count++;
         }
+        lastMovingTags = countFail1;
+        lastBadHeightTags = countFail2;
         if (telemetry != null) {
             telemetry.addData("caculate Position Fail Count 1: ", countFail1);
             telemetry.addData("caculate Position Fail Count 2: ", countFail2);
         }
+        double distanceSum = 0;
+        for (int i = 0; i < clusterCount; i++) {
+            distanceSum += Math.hypot(clusterSeenForward[i], clusterSeenLeft[i]);
+        }
+        lastTagDistanceInches = clusterCount > 0 ? distanceSum / clusterCount / INCH : 0;
         double[] cluster = fitCluster(clusterSeenForward, clusterSeenLeft, clusterFieldX, clusterFieldY, clusterCount);
+        lastSingleTag = cluster == null;
+        // Heading from the tags alone: the cluster fit, else the single tag poses
+        double tagHeading = Double.NaN;
+        if (cluster != null) {
+            tagHeading = cluster[2];
+        } else if (count > 0) {
+            tagHeading = Math.atan2(sumSin, sumCos);
+        }
+        lastHeadingFromTags = !Double.isNaN(tagHeading);
+
+        if (!Double.isNaN(knownHeading) && clusterCount > 0) {
+            return getPositionWithHeading(clusterCount, tagHeading);
+        }
         if (cluster != null) {
             return getRobotCoordinate(cluster[0], cluster[1], cluster[2]);
         }
@@ -291,8 +342,40 @@ public abstract class calculatePosition {
         }
         double limelightX = sumX/count;
         double limelightY = sumY/count;
-        double limelightAngle = Math.atan2(sumSin, sumCos);
-        return getRobotCoordinate(limelightX, limelightY, limelightAngle);
+        return getRobotCoordinate(limelightX, limelightY, tagHeading);
+    }
+
+    // Robot position with the heading taken from knownHeading (odometry) instead of the tags. Where the camera sees
+    // each tag (forward / left) is much steadier than the tag's own rotation, and at 50 in every degree of heading error
+    // would move the position about 0.9 in sideways. Each tag gives a camera spot, nearer tags count for more.
+    // The returned heading is still the tags' own (for the filter's slow heading correction), or knownHeading if the
+    // tags gave none. A tag heading further than HEADING_CHECK_DEG from knownHeading means a bad frame: {3}
+    private double[] getPositionWithHeading(int clusterCount, double tagHeading) {
+        double cameraHeading = knownHeading + LIMELIGHT_YAW_RAD;
+        if (!Double.isNaN(tagHeading)
+                && Math.abs(Math.IEEEremainder(tagHeading - cameraHeading, 2 * Math.PI)) > Math.toRadians(HEADING_CHECK_DEG)) {
+            return new double[]{3};
+        }
+        double cos = Math.cos(cameraHeading);
+        double sin = Math.sin(cameraHeading);
+        double sumWeight = 0;
+        double sumX = 0;
+        double sumY = 0;
+        for (int i = 0; i < clusterCount; i++) {
+            double forward = clusterSeenForward[i];
+            double left = clusterSeenLeft[i];
+            // Error grows about with distance squared, 0.5 m floor so a very close tag doesn't take over
+            double d2 = Math.max(0.25, forward * forward + left * left);
+            double w = 1 / d2;
+            sumX += w * (clusterFieldX[i] - (cos * forward - sin * left));
+            sumY += w * (clusterFieldY[i] - (sin * forward + cos * left));
+            sumWeight += w;
+        }
+        double[] robot = getRobotCoordinate(sumX / sumWeight, sumY / sumWeight, cameraHeading);
+        if (!Double.isNaN(tagHeading)) {
+            robot[2] = tagHeading - LIMELIGHT_YAW_RAD;
+        }
+        return robot;
     }
 
     // Best fit camera {x, y, heading} on the field for the cluster, or null with too few / too close tags or a bad fit
@@ -496,10 +579,10 @@ public abstract class calculatePosition {
     final double HIVE_TILT = 30;
     // Where the tag centers are on the HIVE, measured from the pivot with the HIVE level:
     // along the HIVE toward the CELL, and below the pivot (the bottom face of the CELL is just under the pivot).
-    // Manual: CELLS are 18.84in apart and 12.04in deep, tag centers are 9.938 - 2.75 = 7.19in from the front of the CELL,
-    // giving ~14.27in along the HIVE. These two values reproduce the 0.894549m low height measured earlier exactly.
-    final double TAG_ALONG_HIVE = 14.25 * INCH;
-    final double TAG_BELOW_PIVOT = 1.854 * INCH;
+    // From the field CAD tag stickers (2026-11-28): up CELL tags 12.89in out and 49.67in high, down CELL tags 11.39in out
+    // and 35.65in high. The old 14.25 / 1.854 matched a 35.22in low height measured on a field, 0.43in under the CAD
+    final double TAG_ALONG_HIVE = 14.02 * INCH;
+    final double TAG_BELOW_PIVOT = 1.493 * INCH;
 
     // Sticker offsets from the CELL center line (the HIVE arm) to the individual tag centers (manual Figure 9-15)
     final double OUTER_OFFSET = 6.5 * INCH;

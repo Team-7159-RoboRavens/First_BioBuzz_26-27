@@ -24,6 +24,12 @@ public class ShootTestButtonMap extends WorkingBotButtonMap {
         telemetry = op.telemetry;
     }
 
+    // Shoots only with g2 right bumper, no auto shoot
+    @Override
+    protected boolean isAutoShootAllowed() {
+        return false;
+    }
+
     // g2 dpad left / right change the RPM here
     @Override
     protected boolean ballCountButtonsEnabled() {
