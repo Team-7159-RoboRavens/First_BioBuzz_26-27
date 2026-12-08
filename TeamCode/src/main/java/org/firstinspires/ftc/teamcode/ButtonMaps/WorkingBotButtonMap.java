@@ -30,7 +30,8 @@ import java.util.Locale;
 //            bumper = turn the intake to face the nearest flower when not aiming (it doesn't run the transfer), back =
 //            make the current facing forward. No dpad driving. Auto shoot mode (the
 //            default): while RT or LT is held it also shoots by itself once a simulated ball fed now goes in with room
-// Gamepad 2: right trigger intake (1.0, 0.5 while g2 RB or g1 RT / LT is held), left trigger reverse (-0.2, -0.5
+// Gamepad 2: right trigger intake (1.0, 0.6 while g1 RT / LT is held; the intake runs 0.6 by itself whenever
+//            the transfer spins, RT raises it to 1.0), left trigger reverse (-0.2, -0.5
 //            pressed all the way), right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
 //            hold a = transfer backwards, hold x flower, back = relocalize from the Limelight,
 //            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
@@ -59,11 +60,11 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: transfer and intake ----------------
     // Transfer power for g2's right bumper, a (backwards) and auto shoot feeding
     public static double SHOOT_TRANSFER_POWER = 1.0;
-    // Intake power while auto shoot feeds and the intake trigger isn't held (same low power as below)
-    public static double SHOOT_INTAKE_POWER = 0.5;
-    // g2 right trigger intake power, lower while g2 holds right bumper or g1 holds either trigger
+    // Intake power whenever the transfer spins, g2 right trigger raises it to INTAKE_POWER (the shooting tests use this)
+    public static double SHOOT_INTAKE_POWER = 0.6;
+    // g2 right trigger intake power, lower while g1 holds either trigger and the transfer is off
     public static double INTAKE_POWER = 1.0;
-    public static double INTAKE_WITH_TRANSFER_POWER = 0.5;
+    public static double INTAKE_WITH_TRANSFER_POWER = 0.6;
     // g2 left trigger runs the intake backwards: light below OUTTAKE_FULL_TRIGGER, full past it
     public static double OUTTAKE_LIGHT_POWER = -0.2;
     public static double OUTTAKE_FULL_POWER = -0.5;
@@ -1209,12 +1210,14 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
 
         updateBallCount(vals[0], vals[2]);
-        // Low intake power while g2 holds right bumper or g1 holds either trigger
-        boolean slowIntake = g2.right_bumper
-                || g1.right_trigger > TRIGGER_PRESSED || g1.left_trigger > TRIGGER_PRESSED;
-        vals[1] = getFixedIntakePower(slowIntake);
-        if (vals[1] == 0 && shooting) {
-            vals[1] = SHOOT_INTAKE_POWER;
+        if (vals[2] != 0) {
+            // Transfer spinning: intake always runs, g2 RT = full power, g2 LT still reverses
+            double trigger = getFixedIntakePower(false);
+            vals[1] = trigger != 0 ? trigger : SHOOT_INTAKE_POWER;
+        } else {
+            // Low intake power while g1 holds either trigger
+            boolean slowIntake = g1.right_trigger > TRIGGER_PRESSED || g1.left_trigger > TRIGGER_PRESSED;
+            vals[1] = getFixedIntakePower(slowIntake);
         }
         // Hold x to lower the flower
         if (isFlowerHeld()) {

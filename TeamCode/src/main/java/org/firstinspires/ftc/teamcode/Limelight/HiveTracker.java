@@ -140,6 +140,16 @@ public class HiveTracker {
         return saved[pedroY > 72 ? 1 : 0];
     }
 
+    // Counts the CELL on this side as down until it is read up again (STABLE_READS frames)
+    public void assumeDown(double pedroY) {
+        int cell = pedroY > 72 ? 1 : 0;
+        saved[cell] = DOWN;
+        savedTime[cell] = timer.seconds();
+        pending[cell] = UNKNOWN;
+        pendingCount[cell] = 0;
+        Log.i("HiveTracker", "CELL " + cell + " not seen lately, assumed down");
+    }
+
     public boolean isUp(double pedroY) {
         return getState(pedroY) == UP;
     }

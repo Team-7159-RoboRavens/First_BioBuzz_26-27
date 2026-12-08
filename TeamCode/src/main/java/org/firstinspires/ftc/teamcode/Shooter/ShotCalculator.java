@@ -9,7 +9,8 @@ public class ShotCalculator {
     // Ball speed leaving the shooter for each shooter RPM, in/s. Sets the flight time for moving shots: at 1.13 the
     // ball is in the air about 0.43 s at 32.7 in and 0.61 s at 46.2 in, and close shots go in near the top of the arc.
     // Lower it if moving shots land behind the opening (in the direction the robot moves), raise it if they land past it
-    public static double BALL_SPEED_PER_RPM = 1.13;
+    // Kept equal to ShotClearanceModel.BALL_SPEED_PER_RPM
+    public static double BALL_SPEED_PER_RPM = 1.150;
 
     // ---------------- Tuning: RPM ----------------
     // Tested shots: distance ("dist" in teleop telemetry, inches) and the RPM that scored. Keep sorted by distance.
@@ -21,9 +22,12 @@ public class ShotCalculator {
     // Added to every shot. Raise if every shot lands short, lower if every shot goes long
     public static double RPM_OFFSET = 0;
     // Plus this many RPM at these distances (inches, sorted), a straight line between points and 0 outside them.
-    // 2026-12-04: teleop close and far shots were good but 40-50 in landed a little low, so +2 at 45 in only
-    public static double[] RPM_TRIM_DISTANCE = {38, 45, 52};
-    public static double[] RPM_TRIM = {0, 2, 0};
+    // 2026-12-04: teleop close and far shots were good but 40-50 in landed a little low, so +2 at 45 in was added.
+    // Back to 0: the ball speed refit (ShotClearanceModel.BALL_SPEED_PER_RPM 1.115) raises the model's RPM there
+    // 2026-12-06 tripod video: at 73-80 in shots at the model RPM went in high or over the top, none short, so
+    // 2026-12-06: the -3.3 (38-60 in) / -4 (78 in) trims went into the ball speed (now 1.150 with the raised lip), so 0
+    public static double[] RPM_TRIM_DISTANCE = {38, 60, 78};
+    public static double[] RPM_TRIM = {0, 0, 0};
     public static double MIN_RPM = 120;
     public static double MAX_RPM = 320;
 
@@ -32,6 +36,9 @@ public class ShotCalculator {
     // (ball flight and opening shape, see that class). The table and plain aim are its starting guess, and are used
     // as they are if it finds no shot that goes in. False = the table and plain aim only
     public static boolean USE_CLEARANCE_MODEL = true;
+    // The model places the shooter at the robot's heading if that is within this many degrees of the plain aim,
+    // otherwise this far from the plain aim toward the robot's heading
+    public static double MODEL_POSITION_MAX_TURN_DEG = 12;
 
     // ---------------- Tuning: aim point ----------------
     // Where the opening is. Our HIVE is this far from the center line along x (blue +x, red -x), inches
@@ -48,8 +55,9 @@ public class ShotCalculator {
     // 5.71 deg was tuned with the old shooter / Limelight offsets, which put the shooter 1.15 in right of where it is
     // (as the Limelight sees it), that aimed another 1.4 deg left at 45 in. 7.1 kept the same teleop aim, but on
     // 2026-11-30 teleop shots at 7.1 landed about 4 in left at 40 in (atan(4 / 40) = 5.7 deg), so 1.4 was tried,
-    // then 0 after the next teleop run. On 2026-12-04 shots landed a little right, about 2 in at 50 in (atan(2 / 50) = 2.3 deg)
-    public static double AIM_TRIM_DEG = 2.3;
+    // then 0 after the next teleop run. On 2026-12-04 shots landed a little right, about 2 in at 50 in (atan(2 / 50) = 2.3 deg).
+    // Back to 0 on 2026-12-04 (driver): angled shots went to the far side, see ShotClearanceModel.CENTER_WEIGHT
+    public static double AIM_TRIM_DEG = 0;
 
     // ---------------- Tuning: shooting while moving ----------------
     // Seconds from deciding to shoot until the ball leaves. The robot's position and speed are predicted this far ahead
@@ -62,6 +70,12 @@ public class ShotCalculator {
     // How much of the extra shooter speed from the robot turning is aimed against (0 to ignore it). The shooter is
     // off the robot's center, so while turning it moves sideways even when the center stands still
     public static double ROTATION_COMPENSATION = 1.0;
+    // Share of the extra RPM the model asks for while moving (vs standing at the same spot) that is used. Aim is not
+    // changed. 2026-12-07: moving shots went long, the model added 11-17 RPM at 40-47 in and ~30 in/s, ~0 under 35 in.
+    // 1 = the model's full answer. Lower if moving shots still go long, raise if they go short
+    public static double MOVING_RPM_SCALE = 0.5;
+    // Robot speed (in/s, at the shooter) where MOVING_RPM_SCALE fully applies, less below it, none standing still
+    public static double MOVING_RPM_FULL_SPEED = 8;
 
     // ---------------- Robot geometry ----------------
     // Shooter position from the robot center, measured in the direction the shooter points: forward and to the
@@ -93,6 +107,8 @@ public class ShotCalculator {
         public boolean fromModel;
         // True when the model found no shot this time and the last good correction is held instead (MODEL_HOLD_SECONDS)
         public boolean modelHeld;
+        // RPM taken off the model's moving answer (MOVING_RPM_SCALE), negative = added. The shoot check adds it back
+        public double movingRpmCut;
     }
 
     /**
@@ -204,8 +220,14 @@ public class ShotCalculator {
 
         double offset = rpmOffset(distance);
         double rpm = tableRPM(distance) + offset;
-        // Shooter position once the robot has turned to the plain aim
-        double aimCos = Math.cos(aimShooterHeading), aimSin = Math.sin(aimShooterHeading);
+        // Shooter position at the heading it will shoot from: the robot's own heading when it is near the plain aim
+        // (it is already turned to the model's aim, up to 7 deg from the plain aim on angled shots), otherwise the
+        // plain aim. At the plain aim the shooter was placed up to 0.8 in toward the near side of where it really is
+        double turn = Math.IEEEremainder(r[RELEASE_HEADING] - PEDRO_HEADING_OFFSET - Math.toRadians(AIM_TRIM_DEG)
+                - aimShooterHeading, 2 * Math.PI);
+        double maxTurn = Math.toRadians(MODEL_POSITION_MAX_TURN_DEG);
+        double positionHeading = aimShooterHeading + Math.max(-maxTurn, Math.min(maxTurn, turn));
+        double aimCos = Math.cos(positionHeading), aimSin = Math.sin(positionHeading);
         double modelX = releaseX + SHOOTER_FORWARD * aimCos - SHOOTER_LEFT * aimSin;
         double modelY = releaseY + SHOOTER_FORWARD * aimSin + SHOOTER_LEFT * aimCos;
         boolean haveTable = USE_CLEARANCE_MODEL && modelTable != null && !isBuilder;
@@ -265,6 +287,16 @@ public class ShotCalculator {
             shot.heading = aimShooterHeading + lastModelYawOffset + PEDRO_HEADING_OFFSET + Math.toRadians(AIM_TRIM_DEG);
             shot.clearance = lastModelClearance;
             shot.fromModel = true;
+        }
+        // Moving: keep only MOVING_RPM_SCALE of the RPM change from the standing RPM at this spot (model table)
+        double moveSpeed = length(releaseVx, releaseVy);
+        if (haveTable && MOVING_RPM_SCALE != 1 && moveSpeed > 0) {
+            double stillDistance = length(openingX - modelX, targetY - modelY);
+            double stillAngle = Math.toDegrees(Math.atan2(Math.abs(openingX - modelX), Math.abs(targetY - modelY)));
+            double stillRpm = modelTableRPM(stillDistance, stillAngle) + rpmOffset(stillDistance);
+            double share = MOVING_RPM_FULL_SPEED > 0 ? Math.min(1, moveSpeed / MOVING_RPM_FULL_SPEED) : 1;
+            shot.movingRpmCut = (1 - MOVING_RPM_SCALE) * share * (rpm - stillRpm);
+            rpm -= shot.movingRpmCut;
         }
         shot.rpm = Math.max(MIN_RPM, Math.min(MAX_RPM, rpm));
         shot.distance = distance;
@@ -456,7 +488,8 @@ public class ShotCalculator {
                 if (name.equals("MODEL_TABLE_RPM_SEARCH") || name.equals("MODEL_TABLE_SEARCH_PER_SPEED")
                         || name.equals("USE_CLEARANCE_MODEL") || name.equals("MODEL_REUSE_SECONDS")
                         || name.equals("MODEL_HOLD_SECONDS") || name.equals("MODEL_FADE_SECONDS")
-                        || name.equals("RPM_TRIM_DISTANCE") || name.equals("RPM_TRIM")) {
+                        || name.equals("RPM_TRIM_DISTANCE") || name.equals("RPM_TRIM")
+                        || name.equals("MOVING_RPM_SCALE") || name.equals("MOVING_RPM_FULL_SPEED")) {
                     continue;
                 }
                 try {

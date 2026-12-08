@@ -29,8 +29,8 @@ public class AutoMechanisms {
 
     // Full power (the motor isn't reversed in auto, so negative pulls balls in)
     public static final double INTAKE_POWER = -1.0;
-    // Lower intake power while the transfer spins (shooting), same as teleop
-    public static final double INTAKE_WITH_TRANSFER_POWER = -0.5;
+    // Intake power whenever the transfer spins, same as teleop
+    public static final double INTAKE_WITH_TRANSFER_POWER = -0.6;
 
     // FIX: Changed from 1.0 to -1.0 to spin the continuous servo in the opposite direction
     public static final double SHOOT_FEED_POWER = -1.0;
@@ -163,7 +163,7 @@ public class AutoMechanisms {
         setIntake(INTAKE_POWER);
     }
 
-    // Full intake with the transfer on, picks up a flower while still shooting
+    // Full intake with the transfer on, picks up a flower while still shooting (the one spot not at 0.6)
     public void intakeAndShoot() {
         extendFeeder();
         setIntake(INTAKE_POWER);
