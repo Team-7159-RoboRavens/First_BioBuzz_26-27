@@ -16,7 +16,7 @@ public abstract class BackSideBlueBase extends ThreeCycleBlueBase {
     @Override protected Pose getFirstShotPose() { return BACK_SHOT_POSE; }
     @Override protected double getFirstShotRPM() { return BACK_SHOT_RPM; }
     @Override protected PathState getFirstState() { return PathState.WAIT_FOR_TIP; }
-    @Override protected PathState afterFirstVolley() { return PathState.BACK_TO_PICKUP; }
+    @Override protected PathState afterFirstVolley() { return PathState.BACK_TO_LOWER; }
     // No wait after a volley for the tip, the CELL is read again before the next volley there
     @Override protected boolean waitForTipAfter(PathState shot) { return false; }
 

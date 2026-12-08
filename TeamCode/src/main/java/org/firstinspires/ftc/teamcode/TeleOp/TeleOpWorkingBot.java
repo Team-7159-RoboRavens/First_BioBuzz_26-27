@@ -107,7 +107,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
                     + new java.text.SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new java.util.Date());
             saveTimer.reset();
         }
-        if (saveTimer.seconds() > SAVE_SECONDS) {
+        // Match teleops keep no log, so they never save
+        if (isLogging() && saveTimer.seconds() > SAVE_SECONDS) {
             saveTimer.reset();
             saveNew();
         }
@@ -303,7 +304,9 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // Stopped before play
             return;
         }
-        saveNew();
+        if (isLogging()) {
+            saveNew();
+        }
         if (saver != null) {
             saver.shutdown();
             try {

@@ -52,11 +52,14 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         EXTRA_APPROACH,
         EXTRA_INTAKE,
         EXTRA_PICKUP,
-        // Back to the first shoot pose to shoot there again (HIVE hasn't tipped, and GardenCycle)
+        // Back to the first shoot pose to shoot there again (GardenCycle)
         RETURN_TO_SHOOT1,
         SHOOT_RETURN,
         // BackSide autos only
         WAIT_FOR_TIP,
+        // Out from the wall after volley 1 so the flower can lower, then on to pre-shoot pose 2
+        BACK_TO_LOWER,
+        BACK_LOWER_WAIT,
         BACK_TO_PICKUP,
         // Back at the first shoot pose but its CELL tipped: around the HIVE to pre-shoot pose 2 for volley 2
         TIPPED_TO_SHOOT2,
@@ -145,6 +148,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // 192 went in a little above center (2026-12-04)
     protected static final double FIRST_SHOT_RPM = 191;
 
+    // Pinpoint farther than this from the start pose before the first path gets the start pose written again.
+    // 2026-12-07 GardenCycleRedRightPark (play 0.67 s after init) drove into the wall on its first path
+    protected static final double START_POSE_TOLERANCE = 1.0;
+    protected static final double START_HEADING_TOLERANCE_DEG = 2.0;
+
     // Wait this long before trusting follower.isBusy() after starting a path
     protected static final double MIN_PATH_TIME = 0.1;
 
@@ -156,7 +164,14 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double SHOOT2_TO_PARK_TIMEOUT = 6.0;
     protected static final double RETURN_TO_SHOOT1_TIMEOUT = 5.0;
     protected static final double BACK_TO_PICKUP_TIMEOUT = 3.0;
+    protected static final double BACK_TO_LOWER_TIMEOUT = 2.0;
+    // BackSide: inches farther from the wall than the first shot where the flower is lowered (too close to lower there)
+    protected static final double FLOWER_ROOM = 5;
+    // Seconds standing still there while the flower comes down
+    protected static final double FLOWER_LOWER_TIME = 0.4;
     protected static final double TIPPED_TO_SHOOT2_TIMEOUT = 8.0;
+    // Back at the first shoot pose, a CELL state older than this counts as not seen
+    protected static final double HIVE_SEEN_MAX_AGE = 0.5;
     protected static final double EXTRA_APPROACH_TIMEOUT = 5.0;
     protected static final double EXTRA_INTAKE_TIMEOUT = 2.0;
     // Extra flower approach pose is this far straight behind the intake end pose, so the robot finishes turning
@@ -187,6 +202,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // Path for this state already handed to the follower
     private boolean pathStarted = false;
+    // Times the start pose had to be written to the Pinpoint again
+    private int startPoseWrites = 0;
     // Volley state, reset on every state change: when feeding started
     private double feedStartTime = -1;
     // Auto time the flywheel got within RPM_TOLERANCE of its target, -1 while it isn't
@@ -265,6 +282,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Around the HIVE on the park wall side from the first shoot pose to pre-shoot pose 2, when its CELL tipped
     protected abstract Pose getTippedControl1();
     protected abstract Pose getTippedControl2();
+    // Park from the first shoot pose goes around the park wall side of the HIVE through these
+    protected abstract Pose getShoot1ParkControl1();
+    protected abstract Pose getShoot1ParkControl2();
     // RPM for volley 2 (at pre-shoot pose 2) and volley 3 (at shoot pose 2)
     protected abstract double getShot2RPM();
     protected abstract double getShot3RPM();
@@ -277,6 +297,14 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Where the preload volley and the return volleys are shot from
     protected Pose getFirstShotPose() { return getShootPose1_0(); }
 
+    // BackSide: halfway from the first shot to pre-shoot pose 2, FLOWER_ROOM farther from the wall, turned for pre-shoot 2
+    protected Pose getBackLowerPose() {
+        Pose shot = getFirstShotPose();
+        Pose pre = getPreShootPose2();
+        double away = isRed() ? -FLOWER_ROOM : FLOWER_ROOM;
+        return new Pose((shot.x() + pre.x()) / 2, shot.y() + away, pre.heading());
+    }
+
     protected double getFirstShotRPM() { return FIRST_SHOT_RPM; }
 
     protected PathState getFirstState() { return PathState.MOVE; }
@@ -287,21 +315,27 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected boolean returnIfNotTipped() { return true; }
 
     // Back at the first shoot pose and its CELL tipped: go around to the other side (false = wait for it to be up)
-    protected boolean goAroundIfTipped() { return returnIfNotTipped(); }
+    // Off: the three cycle never comes back here, GardenCycle waits for the CELL
+    protected boolean goAroundIfTipped() { return false; /* returnIfNotTipped(); */ }
+
+    // Back at the first shoot pose and its CELL not seen lately: count it as down until it is read up
+    protected boolean assumeDownIfUnseen() { return false; }
 
     // Safe autos don't need it
     protected boolean usesLimelight() { return true; }
 
-    // After the garden pickup: back to the first shoot pose only if its CELL is still up (not moving or down)
+    // After the garden pickup: always on to the other side (shoot pose 2), no check if the first shoot CELL tipped
     protected PathState afterGardenIntake() {
-        if (!returnIfNotTipped() || hive == null) {
-            return PathState.INTAKE_POS_SHOOT_POS2;
-        }
-        // Recheck right before deciding, the saved state is kept if the tags aren't in view
-        hive.check();
-        int state = hive.getState(getFirstShotPose().y());
-        Log.i("ThreeCycleAutoBase", "first shoot CELL is " + HiveTracker.name(state) + " after the garden pickup");
-        return state == HiveTracker.UP ? PathState.RETURN_TO_SHOOT1 : PathState.INTAKE_POS_SHOOT_POS2;
+        // Old Limelight check: back to the first shoot pose if its CELL was still up
+        // if (!returnIfNotTipped() || hive == null) {
+        //     return PathState.INTAKE_POS_SHOOT_POS2;
+        // }
+        // // Recheck right before deciding, the saved state is kept if the tags aren't in view
+        // hive.check();
+        // int state = hive.getState(getFirstShotPose().y());
+        // Log.i("ThreeCycleAutoBase", "first shoot CELL is " + HiveTracker.name(state) + " after the garden pickup");
+        // return state == HiveTracker.UP ? PathState.RETURN_TO_SHOOT1 : PathState.INTAKE_POS_SHOOT_POS2;
+        return PathState.INTAKE_POS_SHOOT_POS2;
     }
 
     // ExtraLoad and BackSide right park go to the extra flower instead
@@ -325,9 +359,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     }
 
     // Volleys followed by a wait for our CELL to start tipping, only where a later step reads that CELL's state.
-    // Three cycle: the return after the garden pickup is decided by it
+    // Off: the return after the garden pickup no longer reads it
     protected boolean waitForTipAfter(PathState shot) {
-        return shot == PathState.SHOOT_PRELOAD1 && returnIfNotTipped();
+        return false;
+        // return shot == PathState.SHOOT_PRELOAD1 && returnIfNotTipped();
     }
 
     // Volleys that check the Limelight first. Return false for a shoot pose where the tags are never in view
@@ -336,6 +371,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     }
 
     protected double getParkDeadline() { return PARK_DEADLINE; }
+
+    // Shoot pose 2 to the extra flower curves through this when set, null = straight line
+    protected Pose getExtraApproachControl() { return null; }
+    // Seconds into the drive to the extra flower before the flower lowers, infinite = at the approach pose
+    protected double getExtraLowerDelay() { return Double.POSITIVE_INFINITY; }
 
     // ---------------- Paths ----------------
 
@@ -355,6 +395,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected Path curveTo(Pose nominalStart, Pose control, Pose end) {
         Pose start = fromActual(nominalStart);
         return withHeading(curve(start, control, end), start, end);
+    }
+
+    protected Path curveTo(Pose nominalStart, Pose control1, Pose control2, Pose end) {
+        Pose start = fromActual(nominalStart);
+        return withHeading(curve(start, control1, control2, end), start, end);
     }
 
     // Long paths face the travel direction, short ones turn evenly from start to end
@@ -430,17 +475,29 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         return Math.abs(a.x() - b.x()) < 0.01 && Math.abs(a.y() - b.y()) < 0.01;
     }
 
-    // Park from wherever the robot is: away from the wall from the extra flower, a straight line from the
-    // first shoot side, otherwise the shared park curve
+    // Park from wherever the robot is: away from the wall from the extra flower, around the HIVE from the three
+    // cycle first shoot pose, a straight line from the BackSide first shoot side, otherwise the shared park curve
     protected Path buildParkPath() {
         if (samePlace(here, getExtraIntakeEndPose()) || samePlace(here, getExtraApproachPose())) {
             return curveTo(here, getExtraParkControl(), getParkPose());
         }
-        if (samePlace(here, getStartPose()) || samePlace(here, getFirstShotPose())
-                || samePlace(here, getShootPose1())) {
+        // A straight line from here ran into the HIVE
+        if (samePlace(here, getShootPose1()) || samePlace(here, getShootPose1_0())) {
+            return curveTo(here, getShoot1ParkControl1(), getShoot1ParkControl2(), getParkPose());
+        }
+        if (samePlace(here, getStartPose()) || samePlace(here, getFirstShotPose())) {
             return lineTo(here, getParkPose());
         }
         return curveTo(here, getParkControl(), getParkPose());
+    }
+
+    // To the extra flower, out toward the park wall first from shoot pose 2 when there is a control
+    protected Path buildExtraApproachPath() {
+        Pose control = getExtraApproachControl();
+        if (control != null && samePlace(here, getShootPose2())) {
+            return curveTo(here, control, getExtraApproachPose());
+        }
+        return lineTo(here, getExtraApproachPose());
     }
 
     // Starts the path once, then returns true when it is done or timed out
@@ -516,6 +573,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             case SHOOT_PRELOAD3:
             case SHOOT_POS2_PARK_POS:
             case DONE:
+            case BACK_TO_LOWER:
+            case BACK_LOWER_WAIT:
             case BACK_TO_PICKUP:
                 return getShot3RPM();
             default:
@@ -974,7 +1033,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
             case MOVE:
                 firstSpinUpDone();
-                if (runPathTo(() -> lineTo(getStartPose(), getFirstShotPose()), getFirstShotPose(),
+                if (!pathStarted) {
+                    checkStartPose("first path");
+                }
+                // From the start pose itself, not the Pinpoint: one stale read sent this path into the wall
+                if (runPathTo(() -> withHeading(line(getStartPose(), getFirstShotPose()), getStartPose(),
+                                getFirstShotPose()), getFirstShotPose(),
                         SHOOT1_TO_SHOOT1_1_TIMEOUT)) {
                     setPathState(PathState.SHOOT_PRELOAD1);
                 }
@@ -1021,8 +1085,26 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 }
                 break;
 
+            case BACK_TO_LOWER:
+                // Out from the wall first, the flower can't lower at the first shoot pose
+                mechanisms.intakeKeepFlywheel();
+                primeFlywheel();
+                if (runPathTo(() -> lineTo(here, getBackLowerPose()), getBackLowerPose(), BACK_TO_LOWER_TIMEOUT)) {
+                    mechanisms.lowerFlower();
+                    setPathState(PathState.BACK_LOWER_WAIT);
+                }
+                break;
+
+            case BACK_LOWER_WAIT:
+                mechanisms.intakeKeepFlywheel();
+                primeFlywheel();
+                if (pathTimer.seconds() >= FLOWER_LOWER_TIME) {
+                    setPathState(PathState.BACK_TO_PICKUP);
+                }
+                break;
+
             case BACK_TO_PICKUP:
-                // From the BackSide first shot to the flower next to it, then PRE_SHOOT_POS2_SHOOT_POS2 picks it up
+                // From the lower pose to the flower next to it, then PRE_SHOOT_POS2_SHOOT_POS2 picks it up
                 mechanisms.intakeKeepFlywheel();
                 primeFlywheel();
                 if (runPathTo(() -> lineTo(here, getPreShootPose2()), getPreShootPose2(), BACK_TO_PICKUP_TIMEOUT)) {
@@ -1071,6 +1153,13 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 primeFlywheel();
                 if (runPathTo(() -> lineTo(here, getFirstShotPose()), getFirstShotPose(),
                         RETURN_TO_SHOOT1_TIMEOUT)) {
+                    if (hive != null && assumeDownIfUnseen()) {
+                        hive.check();
+                        double y = follower.pose().y();
+                        if (hive.secondsSinceSeen(y) > HIVE_SEEN_MAX_AGE) {
+                            hive.assumeDown(y);
+                        }
+                    }
                     setPathState(PathState.SHOOT_RETURN);
                 }
                 break;
@@ -1103,7 +1192,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
             case EXTRA_APPROACH:
                 runExtraIntake();
-                if (runPathTo(() -> lineTo(here, getExtraApproachPose()), getExtraApproachPose(),
+                if (pathTimer.seconds() > getExtraLowerDelay()) {
+                    mechanisms.lowerFlower();
+                }
+                if (runPathTo(this::buildExtraApproachPath, getExtraApproachPose(),
                         EXTRA_APPROACH_TIMEOUT)) {
                     mechanisms.lowerFlower();
                     setPathState(PathState.EXTRA_INTAKE);
@@ -1239,6 +1331,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     @Override
     public void init_loop() {
         clearBulkCache();
+        // The Pinpoint keeps the last op mode's position, keep writing the start pose until it reads it
+        checkStartPose("init");
+        Pose p = follower.pose();
+        telemetry.addData("Pose vs start", String.format(Locale.US, "%.1f in, %.1f deg off (rewritten %d times)",
+                Math.hypot(p.x() - getStartPose().x(), p.y() - getStartPose().y()),
+                Math.toDegrees(turnSize(p.heading(), getStartPose().heading())), startPoseWrites));
         // Keeps the saved HIVE state current before the start
         if (hive != null) {
             hive.update();
@@ -1256,8 +1354,29 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
     }
 
+    // Reads the Pinpoint (no drive commands) and writes the start pose again if it is off.
+    // Only while the robot sits at the start pose
+    private void checkStartPose(String when) {
+        follower.localizer.update();
+        Pose p = follower.pose();
+        Pose start = getStartPose();
+        double off = Math.hypot(p.x() - start.x(), p.y() - start.y());
+        double turn = turnSize(p.heading(), start.heading());
+        if (off > START_POSE_TOLERANCE || turn > Math.toRadians(START_HEADING_TOLERANCE_DEG)) {
+            startPoseWrites++;
+            Log.w("ThreeCycleAutoBase", String.format(Locale.US,
+                    "%s: Pinpoint at (%.1f, %.1f, %.1f deg), %.1f in / %.1f deg off the start pose, writing it again",
+                    when, p.x(), p.y(), Math.toDegrees(p.heading()), off, Math.toDegrees(turn)));
+            follower.setPose(start);
+        }
+    }
+
     @Override
     public void start() {
+        checkStartPose("start");
+        Pose p = follower.pose();
+        Log.i("ThreeCycleAutoBase", String.format(Locale.US, "start pose (%.1f, %.1f, %.1f deg), rewritten %d times",
+                p.x(), p.y(), Math.toDegrees(p.heading()), startPoseWrites));
         opModeTimer.reset();
         lastLogTime = 0;
         lastVelocityTime = -1;
@@ -1343,8 +1462,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // Standing still RPM for a shot from this pose, from the teleop RPM math
     protected static double aimedRPM(Pose pose, boolean red) {
-        // Without teleop's RPM_TRIM (its 40-50 in shots were low); volley 1 at 44 in was right at the model's RPM
-        ShotCalculator.Shot shot = ShotCalculator.solve(pose.x(), pose.y(), pose.heading(), 0, 0, 0, 0, 0, red);
-        return shot.rpm - (ShotCalculator.rpmOffset(shot.distance) - ShotCalculator.RPM_OFFSET);
+        // Same RPM as teleop, trim included: the model is fitted to volley 1 (191 at Red shoot pose 1)
+        return ShotCalculator.solve(pose.x(), pose.y(), pose.heading(), 0, 0, 0, 0, 0, red).rpm;
     }
 }

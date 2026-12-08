@@ -16,7 +16,9 @@ public class AutoShootCheck {
     // Logs from 2026-11-27 (20 balls) and 2026-11-30 (strafe run 3), RPM 0.15 s later while > 6 RPM off target:
     // RPM now 17 / 23 RPM rms off, the target 3.7 / 7.2, this at 0.06 s 3.7 / 7.5. Following the slope was worse
     // than RPM now (the reading steps 3.1 RPM). Kept a little above 0 so a flywheel that can't get there still shows
-    public static double RPM_RECOVERY_TIME = 0.06;
+    // 2026-12-07: 0.06 -> 0.093, so 20% of the RPM now's error is kept at release (was 8%): teleop fed a ball under
+    // and one on the top rim, so trust the RPM measured now more
+    public static double RPM_RECOVERY_TIME = 0.093;
     // Most RPM the predicted release RPM may differ from the RPM measured now. Not yet tuned from logs
     public static double MAX_RELEASE_RPM_CHANGE = 5;
     // Without the simulation (turned off, or no model this loop): aimed within this many degrees and the flywheel
@@ -61,7 +63,9 @@ public class AutoShootCheck {
                     ? targetRPM + (rpm - targetRPM) * Math.exp(-ShotCalculator.RELEASE_DELAY / tau) : rpm;
             double maxChange = Math.max(0, MAX_RELEASE_RPM_CHANGE);
             releaseRPM = Math.max(rpm - maxChange, Math.min(rpm + maxChange, releaseRPM));
-            simGap = ShotCalculator.checkClearance(x, y, heading, vx, vy, ax, ay, omega, red, releaseRPM);
+            // The flywheel follows the target with the moving cut taken off, the model's ball needs it back
+            simGap = ShotCalculator.checkClearance(x, y, heading, vx, vy, ax, ay, omega, red,
+                    releaseRPM + shot.movingRpmCut);
             if (Double.isFinite(simGap)) {
                 neededGap = Math.max(MIN_GAP, Math.min(GOOD_GAP, shot.clearance - BELOW_BEST));
                 return simGap >= neededGap;

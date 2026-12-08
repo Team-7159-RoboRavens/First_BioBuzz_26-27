@@ -14,14 +14,15 @@ public class IntakeJamGuard {
     // From BallCountDataTest 2026-11-27 at 0.6 power: stuck balls held 4.5-5 A, above 4.0 A for 0.6-4 s at a time.
     // Normal 1-4 ball feeds peaked at 4.25 A and were never above 4.0 A for more than 0.1 s.
     // A stuck motor's current goes up with its power, so the limit is scaled by power / JAM_MEASURED_POWER
-    // (1.0 power = 6.7 A, 0.5 = 3.3 A). Not checked on the robot at 1.0 yet
-    public static double JAM_CURRENT_AMPS = 4.0;
+    // (1.0 power = 7.3 A, 0.5 = 3.7 A). Not checked on the robot at 1.0 yet
+    // Raised 2026-12-07 (was 4.0 A / 3.0 A / 0.4 s): the intake does more now and was reversing on normal feeds
+    public static double JAM_CURRENT_AMPS = 4.4;
     public static double JAM_MEASURED_POWER = 0.6;
     // The scaled limit never goes below this, so normal feeds at low power don't count as stuck
-    public static double MIN_JAM_CURRENT_AMPS = 3.0;
-    public static double JAM_TIME = 0.4;
-    // How long and how hard it runs backwards
-    public static double REVERSE_TIME = 0.25;
+    public static double MIN_JAM_CURRENT_AMPS = 3.5;
+    public static double JAM_TIME = 0.7;
+    // How long and how hard it runs backwards (was 0.25 s)
+    public static double REVERSE_TIME = 0.08;
     public static double REVERSE_POWER = 0.6;
     // Current spike when the motor starts up is ignored for this long, seconds
     public static double START_IGNORE_TIME = 0.3;

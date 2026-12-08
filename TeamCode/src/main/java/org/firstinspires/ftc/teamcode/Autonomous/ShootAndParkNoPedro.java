@@ -17,7 +17,7 @@ public class ShootAndParkNoPedro extends LinearOpMode {
 
     private static final long FEED_MS = 5000;
     private static final double FEED_POWER = 0.7;
-    private static final double INTAKE_POWER = 1;
+    private static final double INTAKE_POWER = 0.6;
 
     // Starting values for the park drive, tune these on the robot.
     // The angle is measured counterclockwise from straight right, so 70 degrees is mostly forward and a little left.

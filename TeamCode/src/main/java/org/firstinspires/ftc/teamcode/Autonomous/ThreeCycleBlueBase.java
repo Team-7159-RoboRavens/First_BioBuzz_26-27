@@ -18,10 +18,11 @@ public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     // shoot pose 2, 7-8.4 deg left; the model gave ~2 in of room at 0 where the balls touched, about 3 deg more
     protected static final double SHOT_2_3_AIM_LEFT_DEG = 8;
     protected static final Pose PRE_SHOOT_POSE_2 = new Pose(90.659, 18.1534, Math.toRadians(-80 + SHOT_2_3_AIM_LEFT_DEG));
-    // RPM for volleys 2 and 3: model RPM here + 3.5, the gap between the model (188.5) and the accurate 192 at volley 1.
+    // RPM for volleys 2 and 3: the clearance model's best RPM at each pose and the auto's heading (2026-12-06, ball
+    // speed 1.150, lip raised 3.5 in; at 1.115 it was 189.1 / 190.2). Model range ~182-189 / 183-192
     // 197 / 201 shot just over every time
-    protected static final double SHOT_2_RPM = 191;
-    protected static final double SHOT_3_RPM = 192;
+    protected static final double SHOT_2_RPM = 185.6;
+    protected static final double SHOT_3_RPM = 187.2;
     // 1.5 in off the wall, the flower pickup ran into it
     protected static final Pose SHOOT_POSE_2 = new Pose(92.4599, 15.7556, Math.toRadians(-80 + SHOT_2_3_AIM_LEFT_DEG));
     protected static final Pose SHOOT_2_CONTROL = new Pose(114.5783, 49.385);
@@ -33,11 +34,17 @@ public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     // Was (128.6621, 96.5547), the robot turned into the flower that close to the wall
     protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
     protected static final Pose EXTRA_PARK_CONTROL = new Pose(119.4599, 73.3556);
+    // Shoot pose 2 to the extra flower bends out toward the park wall, a straight line comes too close to the HIVE
+    protected static final Pose EXTRA_APPROACH_CONTROL = new Pose(124, 32);
 
     // First shoot pose to pre-shoot pose 2 when the first shoot CELL tipped, around the HIVE on the park wall side.
     // Robot center stays about 19 in out from the side of our CELL
     protected static final Pose TIPPED_CONTROL_1 = new Pose(132, 110);
     protected static final Pose TIPPED_CONTROL_2 = new Pose(132, 34);
+
+    // Park from the first shoot pose (GardenCycle), robot edge about 13 in from the HIVE's park wall side
+    protected static final Pose SHOOT1_PARK_CONTROL_1 = new Pose(118, 124);
+    protected static final Pose SHOOT1_PARK_CONTROL_2 = new Pose(124, 92);
 
     @Override protected Pose getShootPose1() { return SHOOT_POSE_1; }
     @Override protected Pose getShootPose1_0() { return SHOOT_POSE_1_0; }
@@ -56,5 +63,8 @@ public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     @Override protected Pose getExtraParkControl() { return EXTRA_PARK_CONTROL; }
     @Override protected Pose getTippedControl1() { return TIPPED_CONTROL_1; }
     @Override protected Pose getTippedControl2() { return TIPPED_CONTROL_2; }
+    @Override protected Pose getShoot1ParkControl1() { return SHOOT1_PARK_CONTROL_1; }
+    @Override protected Pose getShoot1ParkControl2() { return SHOOT1_PARK_CONTROL_2; }
+    @Override protected Pose getExtraApproachControl() { return EXTRA_APPROACH_CONTROL; }
     @Override protected boolean isRed() { return false; }
 }
