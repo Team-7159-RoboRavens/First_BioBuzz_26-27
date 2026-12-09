@@ -11,7 +11,7 @@ public class AutoShootCheck {
     public static double MIN_GAP = 0.75;
     public static double BELOW_BEST = 1.5;
     public static double GOOD_GAP = 2.5;
-    // The simulated ball uses the RPM when it leaves (ShotCalculator.RELEASE_DELAY from now): the flywheel control
+    // The simulated ball uses the RPM when it leaves (rpmLeadTime from now): the flywheel control
     // pulls the RPM back to its target about like exp(-t / this), seconds. 0 = the RPM measured now.
     // Logs from 2026-11-27 (20 balls) and 2026-11-30 (strafe run 3), RPM 0.15 s later while > 6 RPM off target:
     // RPM now 17 / 23 RPM rms off, the target 3.7 / 7.2, this at 0.06 s 3.7 / 7.5. Following the slope was worse
@@ -19,8 +19,10 @@ public class AutoShootCheck {
     // 2026-12-07: 0.06 -> 0.093, so 20% of the RPM now's error is kept at release (was 8%): teleop fed a ball under
     // and one on the top rim, so trust the RPM measured now more
     public static double RPM_RECOVERY_TIME = 0.093;
-    // Most RPM the predicted release RPM may differ from the RPM measured now. Not yet tuned from logs
-    public static double MAX_RELEASE_RPM_CHANGE = 5;
+    // Most RPM the predicted release RPM may differ from the RPM measured now.
+    // 2026-12-08: 5 -> 18. Teleop logs 12-04 to 12-07, 6-40 RPM under target: the flywheel gained median 14 RPM in
+    // 0.15 s (p90 22). The release RPM guess was 8 RPM low on average with 5 (rms 11.0) and is unbiased with 18 (rms 6.8)
+    public static double MAX_RELEASE_RPM_CHANGE = 18;
     // Without the simulation (turned off, or no model this loop): aimed within this many degrees and the flywheel
     // within this many RPM of its target
     public static double AIM_TOLERANCE_DEG = 2;
@@ -28,6 +30,11 @@ public class AutoShootCheck {
     // True = no feed while the clearance model says there is no shot from here. False = the old check feeds the
     // plain aim anyway
     public static boolean BLOCK_NO_SHOT = true;
+
+    // Seconds ahead the release RPM is predicted, NaN = ShotCalculator.RELEASE_DELAY. Only the RPM: the aim and
+    // position are always checked at RELEASE_DELAY, so the robot has to be aimed when it feeds. Per check, not a
+    // setting: teleop sets its own (WorkingBotButtonMap.FEED_LEAD_TIME), the autos keep the default
+    public double rpmLeadTime = Double.NaN;
 
     // Last check's simulated gap for a ball fed now and the gap it needs, inches. NaN when not simulated
     public double simGap = Double.NaN, neededGap = Double.NaN;
@@ -58,9 +65,10 @@ public class AutoShootCheck {
         }
         // The model's best gap, only with the clearance model's answer this loop (or the reused one)
         if (SIMULATE && modelRPM && shot.fromModel && Double.isFinite(x) && Double.isFinite(shot.clearance)) {
+            double delay = Double.isFinite(rpmLeadTime) ? rpmLeadTime : ShotCalculator.RELEASE_DELAY;
             double tau = RPM_RECOVERY_TIME;
             releaseRPM = tau > 0
-                    ? targetRPM + (rpm - targetRPM) * Math.exp(-ShotCalculator.RELEASE_DELAY / tau) : rpm;
+                    ? targetRPM + (rpm - targetRPM) * Math.exp(-delay / tau) : rpm;
             double maxChange = Math.max(0, MAX_RELEASE_RPM_CHANGE);
             releaseRPM = Math.max(rpm - maxChange, Math.min(rpm + maxChange, releaseRPM));
             // The flywheel follows the target with the moving cut taken off, the model's ball needs it back

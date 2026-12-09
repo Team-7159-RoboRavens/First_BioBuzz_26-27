@@ -23,13 +23,17 @@ public abstract class ThreeCycleRedBase extends ThreeCycleAutoBase {
     protected static final double SHOT_2_RPM = 185.8;
     protected static final double SHOT_3_RPM = 186.8;
     // 1.5 in off the wall, the flower pickup ran into it
-    protected static final Pose SHOOT_POSE_2 = new Pose(52.341, 128.1444, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
+    // 2026-12-08: was (52.341, 128.1444). Pushed the wall until the 2 s timeout in every 12-05 to 12-07 run,
+    // stopped at (52.4-53.1, 127.2-127.4). Now where it stopped, 0.2 in back off the wall
+    protected static final Pose SHOOT_POSE_2 = new Pose(52.75, 127.05, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
     protected static final Pose SHOOT_2_CONTROL = new Pose(29.4217, 94.615);
     protected static final Pose SHOOT_2_CONTROL_2 = new Pose(29.4217, 94.615);
     protected static final Pose PARK_CONTROL = new Pose(37.4579, 80.1452);
 
     // Extra flower on the park wall, set by hand so the 3.5 in shoot 2 shift doesn't push the pickup into the wall
-    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(13.0401, 46.4453, Math.toRadians(190));
+    // 2026-12-08: was (13.0401, 46.4453). Stopped against the wall at (16.8-17.5, 46.6-46.8)
+    // in both 12-06 / 12-07 runs. Now where it stops, no farther out, so it still touches the flower
+    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(17.2, 46.7, Math.toRadians(190));
     // Was (16.8379, 47.4453), the robot turned into the flower that close to the wall
     protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
     protected static final Pose EXTRA_PARK_CONTROL = new Pose(24.5401, 70.6444);

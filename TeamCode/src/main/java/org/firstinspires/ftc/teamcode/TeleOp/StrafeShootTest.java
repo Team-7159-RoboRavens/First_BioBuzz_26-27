@@ -161,6 +161,7 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
         @Override protected boolean isRadialStrafe() { return radial; }
         @Override protected boolean ballCountButtonsEnabled() { return false; }
         @Override protected boolean isFlowerHeld() { return false; }
+        @Override protected boolean isWiggleHeld() { return false; }
         @Override protected String getRPMModeName() { return "auto (test)"; }
 
         @Override

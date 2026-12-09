@@ -26,30 +26,37 @@ import org.firstinspires.ftc.teamcode.TeleOp.TeleOpData;
 import java.util.Locale;
 
 // Gamepad 1: drive, hold RT to aim at our HIVE, hold LT to strafe along the shooting line while aiming,
-//            B = turn the strafe around, hold left bumper = wiggle side to side to free a stuck flower, right
-//            bumper = turn the intake to face the nearest flower when not aiming (it doesn't run the transfer), back =
-//            make the current facing forward. No dpad driving. Auto shoot mode (the
+//            B = turn the strafe around, left bumper = turn the intake to face the nearest flower when not aiming (it
+//            doesn't run the transfer), hold right bumper = turn the intake or its back toward the way it drives
+//            (whichever is closer; x toggles intake only), back = make the current facing forward. No dpad driving. Auto shoot mode (the
 //            default): while RT or LT is held it also shoots by itself once a simulated ball fed now goes in with room
-// Gamepad 2: right trigger intake (1.0, 0.6 while g1 RT / LT is held; the intake runs 0.6 by itself whenever
-//            the transfer spins, RT raises it to 1.0), left trigger reverse (-0.2, -0.5
-//            pressed all the way), right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
-//            hold a = transfer backwards, hold x flower, back = relocalize from the Limelight,
+// Gamepad 2: right trigger intake (1.0, 0.6 while g1 RT / LT is held), left trigger reverse (-0.2, -0.5
+//            pressed all the way). While the transfer spins the intake runs 1.0 by itself, RT = 0.6, LT = stop.
+//            Right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
+//            hold a = transfer backwards, hold x flower, hold b = wiggle side to side to free a stuck flower,
+//            back = relocalize from the Limelight,
 //            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
-//            right stick all the way up = fixed RPM, all the way down = automatic RPM, ball count: y +1, b = 4,
-//            left stick click = 0.
+//            right stick all the way up = fixed RPM, all the way down = automatic RPM, y = turn the transfer about a
+//            quarter turn (moves the balls up), left stick click = ball count 0.
 //            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
 //            left stick all the way left = the ball went in
 public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: turning to aim ----------------
     // Turn power per radian of aim error. Higher = snappier aim, too high wobbles around the target
-    public static double ROTATE_KP = 1.2;
+    // 2026-12-08: 1.2 -> 1.5. Teleop logs 12-04 to 12-07 standing still: almost no overshoot, but 5-10 deg took 0.52 s
+    // to get within 3 deg (about 0.15 power at 7 deg)
+    public static double ROTATE_KP = 1.5;
     // Turn power per rad/s the robot turns slower than the aim heading moves, slows the turn before it gets there so
     // it doesn't swing past. Raise it if the aim still overshoots, then raise ROTATE_KP for a faster aim. 0 turns it off
     public static double ROTATE_KD = 0.1;
     // Turn power per rad/s the aim heading moves while driving, so the aim keeps up instead of trailing behind.
     // Raise it if "aim err" stays on one side while strafing, lower it if the robot turns ahead of the aim. 0 turns it off
     public static double ROTATE_KF = 0.15;
-    public static double ROTATE_MAX_POWER = 0.7;
+    // 2026-12-08: 0.7 -> 1.0, aim was a median 31 deg off at the RT press and 30-60 deg took 0.86 s to get within 3 deg
+    public static double ROTATE_MAX_POWER = 1.0;
+    // Left stick drive power x this, capped at 1: 1.1 reaches full power at about 96% stick instead of 100%
+    // (2026-12-09). 1 = the old curve
+    public static double DRIVE_STICK_GAIN = 1.1;
     // Smallest turn power used outside the tolerance, so it doesn't stall just short of the target. At a 12.5 V battery,
     // scaled up as the battery drops. 2026-12-04 teleop: at 0.06 (not scaled) the aim stalled 3-4 deg short for up to
     // 16 s (0.07-0.08 sent at 9.7-10.5 V, about 0.06 at 12.5 V), so auto shoot never fed. About 0.075 at 12.5 V
@@ -60,8 +67,10 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: transfer and intake ----------------
     // Transfer power for g2's right bumper, a (backwards) and auto shoot feeding
     public static double SHOOT_TRANSFER_POWER = 1.0;
-    // Intake power whenever the transfer spins, g2 right trigger raises it to INTAKE_POWER (the shooting tests use this)
-    public static double SHOOT_INTAKE_POWER = 0.6;
+    // Intake power whenever the transfer spins (the shooting tests use this)
+    public static double SHOOT_INTAKE_POWER = 1.0;
+    // g2 right trigger intake power while the transfer spins (left trigger stops the intake then)
+    public static double SHOOT_INTAKE_SLOW_POWER = 0.6;
     // g2 right trigger intake power, lower while g1 holds either trigger and the transfer is off
     public static double INTAKE_POWER = 1.0;
     public static double INTAKE_WITH_TRANSFER_POWER = 0.6;
@@ -71,8 +80,23 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double OUTTAKE_FULL_TRIGGER = 0.95;
     // Triggers past this count as pressed
     public static double INTAKE_TRIGGER_PRESSED = 0.1;
+    // g2 y runs the transfer forward this long, about a quarter turn, seconds. Guessed (the servo's speed isn't
+    // known): time one full turn at full power and use a quarter of it
+    public static double TRANSFER_STEP_SECONDS = 0.15;
+    private long transferStepEndNanos = 0;
     // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
     private final AutoShootCheck shootCheck = new AutoShootCheck();
+    // Auto shoot predicts the flywheel RPM this long after the feed starts, seconds (the autos keep
+    // ShotCalculator.RELEASE_DELAY 0.15). Only the RPM: the aim must be right when it feeds, a ball can leave
+    // sooner than this (teleop logs 12-04 to 12-07: 10% of a volley's first balls left within 0.28 s of the transfer
+    // starting, later balls p10 0.40 s, median 0.50). With 0.15 it waited out every shot's RPM dip although the
+    // flywheel is back in about 0.24 s, before the next ball gets there. The release RPM is still held within
+    // AutoShootCheck.MAX_RELEASE_RPM_CHANGE of the RPM now. Lower it if balls after the first go short
+    public static double FEED_LEAD_TIME = 0.3;
+    // FEED_LEAD_TIME only within this many seconds of the last counted shot (the rest of a volley). A volley's first
+    // ball may already sit high and leave in 0.28 s, so it uses RELEASE_DELAY
+    public static double FEED_LEAD_AFTER_SHOT_SECONDS = 3;
+    private double lastShotSeconds = Double.NEGATIVE_INFINITY;
     public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
@@ -95,7 +119,22 @@ public class WorkingBotButtonMap extends PinpointBM {
     // When holding one spot on the line (tests), stops pushing this close to it, inches
     public static double HOLD_TOLERANCE = 0.3;
 
-    // ---------------- Tuning: wiggle (left bumper) ----------------
+    // ---------------- Tuning: turning toward the drive direction (g1 right bumper) ----------------
+    // Turn power per radian off the drive direction, and how much less for how fast it already turns
+    public static double TRAVEL_TURN_KP = 1.0;
+    public static double TRAVEL_TURN_KD = 0.08;
+    // Most turn power at full drive speed. Turning takes power from driving, so keep it low. When driving slower
+    // the spare wheel power is used instead, which costs no speed
+    public static double TRAVEL_TURN_MAX_POWER = 0.3;
+    // Stops turning this close to the drive direction
+    public static double TRAVEL_TURN_TOLERANCE_DEG = 4;
+    // Only turns while the left stick drives at least this hard
+    public static double TRAVEL_TURN_MIN_DRIVE = 0.3;
+    // Keeps the same end (intake or back) leading until the other one is this much closer, so driving near
+    // sideways doesn't flip between them
+    public static double TRAVEL_TURN_SWITCH_DEG = 20;
+
+    // ---------------- Tuning: wiggle (g2 b) ----------------
     // Goes this far right first, then twice this far left, then twice this far right, and so on (inches)
     public static double WIGGLE_DISTANCE = 1.5;
     // Power per inch from the wiggle target, the most and least power used. Raise the max for a harder shake
@@ -120,6 +159,11 @@ public class WorkingBotButtonMap extends PinpointBM {
     private int modelLoop = 0;
     // RPM used with dpad up (the old fixed value), and when the automatic RPM can't be worked out
     public static double FIXED_RPM = 192;
+    // While not aiming the flywheel holds the standing RPM for the robot's distance, but never for farther than this,
+    // inches. It used to follow the distance, so coming back from the loading side it was up to 27 RPM over at the RT
+    // press (p90) and had to slow down. Speeding up is quick, slowing down isn't. The RPM is flat 186-195 from 30 to
+    // 48 in, then about +1.2 per inch. 0 = the old way (this loop's shot RPM)
+    public static double PRESPIN_MAX_DISTANCE = 48;
 
     // ---------------- Tuning: Limelight ----------------
     // Most Limelight position solves per second, more just adds loop time
@@ -215,7 +259,11 @@ public class WorkingBotButtonMap extends PinpointBM {
     private boolean flowerTurning = false;
     private double flowerTargetHeading = 0;
 
-    // Left bumper wiggle: where it started, the robot's right at the start, and which side it is heading to
+    // Right bumper: true = the intake end leads, false = the back leads
+    private boolean travelIntakeLeads = true;
+    // g1 x toggles: true = the right bumper always turns the intake to lead, false = intake or back, whichever is closer
+    private boolean travelIntakeOnly = false;
+    // g2 b wiggle: where it started, the robot's right at the start, and which side it is heading to
     private boolean wiggling = false;
     private double wiggleStartX, wiggleStartY, wiggleRightX, wiggleRightY;
     private int wiggleSide = 1;
@@ -381,6 +429,8 @@ public class WorkingBotButtonMap extends PinpointBM {
             initXLast = x;
             initYLast = y;
         }
+        // An init press (start pose choice) shouldn't toggle the right bumper mode at the start
+        g1.xWasPressed();
         for (String note : initNotes) {
             telemetry.addLine(note);
         }
@@ -478,9 +528,13 @@ public class WorkingBotButtonMap extends PinpointBM {
 
         // Left stick only, the dpad doesn't drive
         getMovement(g1.left_stick_x, g1.left_stick_y, stickMovement);
-        double forward = stickMovement[0];
-        double right = stickMovement[1];
-        // Only the right stick turns, the bumpers don't
+        // Stick gain: full power comes a bit before the stick's edge. The length is capped at 1, so the direction
+        // (diagonals included) doesn't change
+        double stickLength = Math.hypot(stickMovement[0], stickMovement[1]);
+        double stickScale = stickLength > 0 ? Math.min(DRIVE_STICK_GAIN, 1 / stickLength) : 0;
+        double forward = stickMovement[0] * stickScale;
+        double right = stickMovement[1] * stickScale;
+        // The right stick turns, the bumpers only start the automatic turns below
         double driverRotate = getRotation(g1.right_stick_x);
         boolean driverTranslating = forward != 0 || right != 0;
         boolean driverRotating = driverRotate != 0;
@@ -494,6 +548,9 @@ public class WorkingBotButtonMap extends PinpointBM {
             strafeStage = StrafeStage.APPROACH;
         }
         // B turns the strafe around. Read every loop so an old press doesn't count later
+        if (g1.xWasPressed()) {
+            travelIntakeOnly = !travelIntakeOnly;
+        }
         if (g1.bWasPressed() && strafeStage == StrafeStage.STRAFE) {
             strafeDirection = -strafeDirection;
         }
@@ -517,8 +574,8 @@ public class WorkingBotButtonMap extends PinpointBM {
         lastPosition = position;
         lastHeadingError = headingError;
 
-        // Pressing the g1 shoot bumper (right) turns to the nearest flower. Read every loop so an old press doesn't count later
-        if (g1.rightBumperWasPressed() && fieldPoseKnown) {
+        // Pressing g1 left bumper turns to the nearest flower. Read every loop so an old press doesn't count later
+        if (g1.leftBumperWasPressed() && fieldPoseKnown) {
             flowerTurning = true;
             flowerTargetHeading = getNearestFlowerHeading(position.xInches - 72, position.yInches - 72);
         }
@@ -527,7 +584,9 @@ public class WorkingBotButtonMap extends PinpointBM {
             flowerTurning = false;
         }
 
-        // Rotation: the driver always wins, then aim while a trigger is held, otherwise the flower turn
+        // Rotation: the driver always wins, then aim while a trigger is held, then the flower turn, otherwise turn
+        // toward the drive direction while right bumper is held
+        double driveHeading = getDriveHeading(position, fieldPoseKnown);
         double rotate = driverRotate;
         if (flowerTurning) {
             double flowerError = Math.IEEEremainder(flowerTargetHeading - position.headingRadians, 2 * Math.PI);
@@ -537,6 +596,8 @@ public class WorkingBotButtonMap extends PinpointBM {
             }
         } else if (!driverRotating && aiming && shotValid) {
             rotate = getAimRotationPower(headingError, shot.headingRate);
+        } else if (!driverRotating && !aiming && g1.right_bumper) {
+            rotate = getTravelTurnPower(forward, right, driveHeading);
         }
 
         if (debugTelemetry) {
@@ -571,7 +632,8 @@ public class WorkingBotButtonMap extends PinpointBM {
         // Tests don't use auto shoot, so they don't show a shoot mode
         String shootMode = !isAutoShootAllowed() ? ""
                 : !autoShootMode ? ", shoot normal" : g2.left_bumper ? ", shoot auto (HELD by g2)" : ", shoot auto";
-        telemetry.addData("Modes", "rpm %s%s%s", getRPMModeName(), shootMode,
+        telemetry.addData("Modes", "rpm %s%s, RB %s%s", getRPMModeName(), shootMode,
+                travelIntakeOnly ? "intake leads" : "intake or back",
                 relocalizing ? ", RELOCALIZING" : "");
         if (debugTelemetry) {
             telemetry.addData("Position", "sd %.2f in, wheels vs pods %.1f in/s%s", positionFilter.getPositionSigma(),
@@ -584,7 +646,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
 
         // Translation: the driver always wins, then the wiggle, otherwise strafe while LT is held
-        boolean wiggleHeld = g1.left_bumper && !driverTranslating;
+        boolean wiggleHeld = isWiggleHeld() && !driverTranslating;
         if (!wiggleHeld) {
             wiggling = false;
         }
@@ -603,8 +665,43 @@ public class WorkingBotButtonMap extends PinpointBM {
             double robotRight = fieldPowerX * sin - fieldPowerY * cos;
             return Mechanumdrive.setMotorPowers(robotForward, robotRight, rotate, drivePowers);
         }
-        return Mechanumdrive.fieldOrientedDrive(forward, right, rotate,
-                Math.PI / 2 + getDriveHeading(position, fieldPoseKnown), drivePowers);
+        return Mechanumdrive.fieldOrientedDrive(forward, right, rotate, Math.PI / 2 + driveHeading, drivePowers);
+    }
+
+    // Clockwise turn power that brings the intake or the back (whichever is closer) around to the way the left stick
+    // drives. Uses the stick, not the measured velocity, so it doesn't lag and knows the way at low speed. The drive
+    // is field oriented, so the robot keeps going the same way while it turns.
+    // Speed: a mecanum wheel's power is about |forward| + |right| + |turn|, and anything over 1 scales the drive down.
+    // So it turns with the spare power first (free when driving slowly), and at full speed only up to
+    // TRAVEL_TURN_MAX_POWER. Driving straight ahead or back is faster than sideways or diagonal, so the turn pays back
+    private double getTravelTurnPower(double forward, double right, double driveHeading) {
+        // The stick's drive direction in the robot's frame, same rotation as fieldOrientedDrive
+        double cos = Math.cos(driveHeading);
+        double sin = Math.sin(driveHeading);
+        double robotForward = forward * cos - right * sin;
+        double robotRight = right * cos + forward * sin;
+        double drive = Math.abs(robotForward) + Math.abs(robotRight);
+        if (Math.hypot(forward, right) < TRAVEL_TURN_MIN_DRIVE) {
+            return 0;
+        }
+        // Counterclockwise angle from the intake end to the drive direction, and from the back
+        double intakeError = Math.atan2(-robotRight, robotForward);
+        double backError = Math.IEEEremainder(intakeError + Math.PI, 2 * Math.PI);
+        double switchMargin = Math.toRadians(TRAVEL_TURN_SWITCH_DEG);
+        if (travelIntakeOnly) {
+            travelIntakeLeads = true;
+        } else if (travelIntakeLeads && Math.abs(backError) + switchMargin < Math.abs(intakeError)) {
+            travelIntakeLeads = false;
+        } else if (!travelIntakeLeads && Math.abs(intakeError) + switchMargin < Math.abs(backError)) {
+            travelIntakeLeads = true;
+        }
+        double error = travelIntakeLeads ? intakeError : backError;
+        if (Math.abs(error) < Math.toRadians(TRAVEL_TURN_TOLERANCE_DEG)) {
+            return 0;
+        }
+        double maxPower = Math.max(TRAVEL_TURN_MAX_POWER, Math.min(ROTATE_MAX_POWER, 1 - drive));
+        double ccw = error * TRAVEL_TURN_KP - turnRate * TRAVEL_TURN_KD;
+        return -Math.max(-maxPower, Math.min(maxPower, ccw));
     }
 
     // Robot heading measured from the driving forward direction, radians
@@ -1047,6 +1144,8 @@ public class WorkingBotButtonMap extends PinpointBM {
             return false;
         }
         KalmanPositionFilter.FieldPosition p = lastPosition;
+        boolean inVolley = System.nanoTime() / 1e9 - lastShotSeconds <= FEED_LEAD_AFTER_SHOT_SECONDS;
+        shootCheck.rpmLeadTime = inVolley ? FEED_LEAD_TIME : Double.NaN;
         return shootCheck.isReady(shot, automaticRPM,
                 p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
                 p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
@@ -1128,10 +1227,19 @@ public class WorkingBotButtonMap extends PinpointBM {
     // Fixed or automatic RPM, set with g2's right stick in readG2Buttons(). ShootTestButtonMap replaces this
     protected double getShooterRPM() {
         boolean shotValid = shot != null && shot.valid;
-        return automaticRPM && shotValid ? shot.rpm : FIXED_RPM;
+        if (!automaticRPM || !shotValid) {
+            return FIXED_RPM;
+        }
+        if (!lastAiming && PRESPIN_MAX_DISTANCE > 0) {
+            // Not aiming: the robot is taken to have balls, so hold the standing RPM for where it will shoot from
+            double distance = Math.min(shot.openingDistance, PRESPIN_MAX_DISTANCE);
+            return ShotCalculator.modelTableRPM(distance, 0) + ShotCalculator.rpmOffset(distance);
+        }
+        return shot.rpm;
     }
 
-    // ShootTestButtonMap uses g2's dpad left / right for the RPM, so it turns the hand count buttons off
+    // ShootTestButtonMap uses g2's dpad left / right for the RPM, so it turns the hand count buttons off (also g2 y's
+    // transfer quarter turn)
     protected boolean ballCountButtonsEnabled() {
         return true;
     }
@@ -1156,13 +1264,14 @@ public class WorkingBotButtonMap extends PinpointBM {
             lastShots = shots;
         }
         if (ballsShot > 0) {
+            lastShotSeconds = now;
             // Every detected shot is recorded, even when the ball count is already 0 (it can't go lower)
             double t = Double.isNaN(logClock) ? now : logClock;
             tagEvents.append(String.format(Locale.US, "%.3f,shot,rpm %.0f target %.0f,%d,%d\n", t, robot.getShootRPM(),
                     targetRPM, lastShots, ballCounter.getCount()));
         }
         boolean buttons = ballCountButtonsEnabled();
-        ballCounter.update(ballsShot, buttons && g2PlusOne, buttons && g2Full, buttons && g2Empty);
+        ballCounter.update(ballsShot, false, false, buttons && g2Empty);
         telemetry.addData("Balls", "%d%s, shots counted %d", ballCounter.getCount(),
                 ballCounter.isCapRemoved() ? " (no limit)" : "", lastShots);
         if (tagShots) {
@@ -1207,13 +1316,21 @@ public class WorkingBotButtonMap extends PinpointBM {
             vals[2] = SHOOT_TRANSFER_POWER;
         } else if (shooting) {
             vals[2] = SHOOT_TRANSFER_POWER;
+        } else if (System.nanoTime() < transferStepEndNanos) {
+            // g2 y quarter turn
+            vals[2] = SHOOT_TRANSFER_POWER;
         }
 
         updateBallCount(vals[0], vals[2]);
         if (vals[2] != 0) {
-            // Transfer spinning: intake always runs, g2 RT = full power, g2 LT still reverses
-            double trigger = getFixedIntakePower(false);
-            vals[1] = trigger != 0 ? trigger : SHOOT_INTAKE_POWER;
+            // Transfer spinning: intake runs full by itself, g2 RT = slower, g2 LT = stopped. RT wins over LT
+            if (g2.right_trigger > INTAKE_TRIGGER_PRESSED) {
+                vals[1] = SHOOT_INTAKE_SLOW_POWER;
+            } else if (g2.left_trigger > INTAKE_TRIGGER_PRESSED) {
+                vals[1] = 0;
+            } else {
+                vals[1] = SHOOT_INTAKE_POWER;
+            }
         } else {
             // Low intake power while g1 holds either trigger
             boolean slowIntake = g1.right_trigger > TRIGGER_PRESSED || g1.left_trigger > TRIGGER_PRESSED;
@@ -1242,6 +1359,11 @@ public class WorkingBotButtonMap extends PinpointBM {
         return g2.x && !flowerBlocked;
     }
 
+    // g2 b, unless this press of b ended a shot tag. The shooting tests use b to tag balls, so they turn it off
+    protected boolean isWiggleHeld() {
+        return g2.b && !wiggleBlocked;
+    }
+
     // ---------------- g2 buttons and shot tags ----------------
     // A dpad direction waits this long for x / y / b / a before it's dropped, seconds
     public static double TAG_TIMEOUT = 3;
@@ -1258,12 +1380,13 @@ public class WorkingBotButtonMap extends PinpointBM {
     private static final String[] G2_BUTTONS = {"dpad_up", "dpad_down", "dpad_left", "dpad_right", "x", "y", "b", "a"};
     private static final String[] TAG_SIZES = {"a little (in)", "rim to 4 in", "4-8 in", "8+ in"};
     private final boolean[] g2Last = new boolean[G2_BUTTONS.length];
-    // This loop's normal presses (not used for a tag)
-    private boolean g2PlusOne, g2Full, g2Empty;
+    // This loop's normal press (not used for a tag)
+    private boolean g2Empty;
     // x ended a tag: the flower stays up until x is let go
     private boolean flowerBlocked = false;
-    // Same for a and the transfer back
+    // Same for a and the transfer back, and b and the wiggle
     private boolean transferBackBlocked = false;
+    private boolean wiggleBlocked = false;
     // g2 right stick click last loop, for the shoot mode switch
     private boolean modeButtonLast = false;
     private int pendingDirection = 0;
@@ -1283,7 +1406,7 @@ public class WorkingBotButtonMap extends PinpointBM {
     private void readG2Buttons() {
         double now = Double.isNaN(logClock) ? System.nanoTime() / 1e9 : logClock;
         boolean[] b = {g2.dpad_up, g2.dpad_down, g2.dpad_left, g2.dpad_right, g2.x, g2.y, g2.b, g2.a};
-        g2PlusOne = g2Full = g2Empty = false;
+        g2Empty = false;
         for (int i = 0; i < b.length; i++) {
             boolean pressed = b[i] && !g2Last[i];
             if (tagShots && b[i] != g2Last[i]) {
@@ -1309,13 +1432,14 @@ public class WorkingBotButtonMap extends PinpointBM {
                 pendingDirection = 0;
                 if (i == 4) {
                     flowerBlocked = true;
+                } else if (i == 6) {
+                    wiggleBlocked = true;
                 } else if (i == 7) {
                     transferBackBlocked = true;
                 }
-            } else if (i == 5) {
-                g2PlusOne = true;
-            } else if (i == 6) {
-                g2Full = true;
+            } else if (i == 5 && ballCountButtonsEnabled()) {
+                // y was the ball count +1, now a quarter turn of the transfer
+                transferStepEndNanos = System.nanoTime() + (long) (TRANSFER_STEP_SECONDS * 1e9);
             }
         }
         if (pendingDirection != 0 && now - pendingSince > TAG_TIMEOUT) {
@@ -1328,6 +1452,9 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
         if (!g2.a) {
             transferBackBlocked = false;
+        }
+        if (!g2.b) {
+            wiggleBlocked = false;
         }
         // Right stick click switches between auto shoot and normal shoot
         if (g2.right_stick_button && !modeButtonLast) {

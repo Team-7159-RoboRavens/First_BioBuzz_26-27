@@ -40,7 +40,10 @@ public class FlywheelVelocityControl {
     // With no brake it never got back down from 250 to 192 in 3 s
     public static double BRAKE_ENTER_RPM = 6;
     public static double BRAKE_EXIT_RPM = 3;
-    public static double BRAKE_POWER = -0.15;
+    // With RECOVERY_KP 0.03 this is only the floor: the P term reaches it about 21 RPM over at 192 (-0.15) or 26 RPM
+    // over (-0.3), and closer in the P term eases off as before, so it doesn't brake past the target.
+    // 2026-12-08: -0.15 -> -0.3, teleop was up to 27 RPM over at the RT press (p90). Autos use it too
+    public static double BRAKE_POWER = -0.3;
 
     // ---------------- Tuning: feedback ----------------
     // Power per RPM of error

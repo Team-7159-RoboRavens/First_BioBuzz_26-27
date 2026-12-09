@@ -30,6 +30,8 @@ import java.util.function.Supplier;
 
 public abstract class ThreeCycleAutoBase extends OpMode {
     protected Follower follower;
+    // Every loop's drive numbers, saved on stop (DriveLog)
+    private DriveLog driveLog;
     protected AutoMechanisms mechanisms;
     protected Timer pathTimer, opModeTimer;
     // Saved HIVE state from the Limelight, null if the Limelight isn't there
@@ -83,12 +85,13 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final boolean WAIT_FOR_RPM_LATER_VOLLEYS = false;
     // Keep feeding from volley 2 through the flower pickup into volley 3, no stop in between
     protected static final boolean FEED_THROUGH_2_TO_3 = true;
-    // How long each volley feeds
-    protected static final double FEED_TIME_1 = 4.4;
-    protected static final double FEED_TIME_2 = 3.8;
-    protected static final double FEED_TIME_3 = 5.2;
+    // How long each volley feeds before it jiggles. 2026-12-08: volley 1 4.4 -> 4.0, volley 2 3.8 -> 4.0,
+    // volley 3 5.2 -> 4.8 (that time went to JIGGLE_WAIT_TIME). The return volley kept at 3.8
+    protected static final double FEED_TIME_1 = 4.0;
+    protected static final double FEED_TIME_2 = 4.0;
+    protected static final double FEED_TIME_3 = 4.8;
     // One flower's worth of balls like volley 2
-    protected static final double FEED_TIME_RETURN = FEED_TIME_2;
+    protected static final double FEED_TIME_RETURN = 3.8;
 
     // A volley ends early once this many balls are counted from flywheel RPM dips (Shooter/ShotCounter)
     protected static final int BALLS_PER_VOLLEY = 4;
@@ -100,8 +103,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double JIGGLE_DISTANCE = 3;
     // Max seconds per jiggle move
     protected static final double JIGGLE_MOVE_TIMEOUT = 0.6;
-    // Then feeds this long at most, the volley ends as soon as another ball is counted
-    protected static final double JIGGLE_WAIT_TIME = 1.0;
+    // Then feeds this long at most, the volley ends as soon as another ball is counted. 2026-12-08: 1.0 -> 1.4 -> 1.7
+    protected static final double JIGGLE_WAIT_TIME = 1.7;
 
     // ---------------- Limelight relocalize before each volley ----------------
     // At each shoot pose the robot reads its pose from the HIVE tags before feeding. With the tags in view the
@@ -185,6 +188,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double INTAKE1_TIME = 0.5;
     // Same as INTAKE2
     protected static final double EXTRA_PICKUP_TIME = 0.5;
+    // Leaving a flower, it is raised this many seconds into the drive away, so the robot is already moving
+    protected static final double FLOWER_RAISE_DELAY = 0.4;
     // How close to its end the intake path has to get before it counts as done (Pedro default is 0.025)
     protected static final double INTAKE_END_T = 0.01;
 
@@ -257,6 +262,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected boolean extraDone = false;
     // Volley 2 just ended and the feed keeps going into volley 3
     private boolean feedingThrough = false;
+    // Balls shot while feeding through count for volley 3, so its counter isn't reset when it starts
+    private boolean countingThrough = false;
+    // Raise the flower FLOWER_RAISE_DELAY into the next state (the drive away from it)
+    private boolean flowerRaisePending = false;
 
     // Numbers for each finished path, shown on telemetry
     private final List<String> pathReports = new ArrayList<>();
@@ -781,11 +790,16 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             lastShootTime = t;
             fedTime = 0;
             checkWaitSince = -1;
-            shotCounter.reset();
-            lastLoggedShots = 0;
+            if (countingThrough) {
+                // Balls already shot on the drive here count for this volley
+                countingThrough = false;
+            } else {
+                shotCounter.reset();
+                lastLoggedShots = 0;
+            }
             jiggleStartTime = -1;
-            Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs%s%s",
-                    pathState, mechanisms.getFlywheelRPM(), opModeTimer.seconds(),
+            Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs, %d balls already%s%s",
+                    pathState, mechanisms.getFlywheelRPM(), opModeTimer.seconds(), shotCounter.getShots(),
                     mechanisms.isFlywheelRamping() ? " (still ramping)" : "", shootCheckText()));
         }
         // Pauses the feed while the check doesn't pass (the RPM dip after a ball), not while jiggling
@@ -804,7 +818,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 }
             }
         }
-        if (feed) {
+        // Transfer off during the two jiggle moves, back on once it is back where it shot from (the wait)
+        boolean jiggleMoving = jiggleStartTime >= 0 && jiggleMove < 2;
+        if (jiggleMoving) {
+            mechanisms.stopTransferKeepIntake();
+        } else if (feed) {
             mechanisms.shoot();
             fedTime += t - lastShootTime;
         } else {
@@ -833,6 +851,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         line.append(" shots=").append(shots);
         if (jiggleStartTime >= 0) line.append(" jiggle");
         if (!feed) line.append(" paused");
+        if (jiggleMoving) line.append(" transfer off");
         if (Double.isFinite(shootCheck.simGap)) {
             line.append(" gap=");
             appendFixed(line, shootCheck.simGap, 10);
@@ -961,6 +980,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         if (feedsThrough()) {
             // Transfer stays on and the intake goes to full for the flower pickup
             feedingThrough = true;
+            countingThrough = true;
+            shotCounter.reset();
+            lastLoggedShots = 0;
             mechanisms.intakeAndShoot();
         } else {
             mechanisms.intakeKeepFlywheel();
@@ -970,6 +992,18 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
         tipWaitStart = pathTimer.seconds();
         return false;
+    }
+
+    // Counts balls shot on the drive from volley 2 into volley 3 (the transfer keeps feeding), for volley 3
+    private void countThrough() {
+        shotCounter.update(mechanisms.getFlywheelRPM(), volleyRPM(PathState.SHOOT_PRELOAD3), pathTimer.seconds(),
+                !mechanisms.isFlywheelRamping());
+        int shots = shotCounter.getShots();
+        if (shots > lastLoggedShots) {
+            Log.i("ShotDetected", String.format(Locale.US, "%s ball %d at %.2fs (feeding through, for volley 3)",
+                    pathState, shots, opModeTimer.seconds()));
+        }
+        lastLoggedShots = shots;
     }
 
     // Volley 2 of the three cycle keeps feeding into volley 3
@@ -1066,7 +1100,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             case INTAKE1:
                 mechanisms.intakeKeepFlywheel();
                 if (pathTimer.seconds() >= INTAKE1_TIME) {
-                    mechanisms.raiseFlower();
+                    // Raised once the drive away has started
+                    flowerRaisePending = true;
                     setPathState(afterGardenIntake());
                 }
                 break;
@@ -1122,6 +1157,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             case PRE_SHOOT_POS2_SHOOT_POS2:
                 if (feedingThrough) {
                     mechanisms.intakeAndShoot();
+                    if (countingThrough) {
+                        countThrough();
+                    }
                 } else {
                     mechanisms.intakeKeepFlywheel();
                 }
@@ -1219,7 +1257,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case SHOOT_POS2_PARK_POS:
-                if (pathTimer.seconds() > 0.1) {
+                // After the extra flower pickup too: only once the drive away has started
+                if (pathTimer.seconds() > FLOWER_RAISE_DELAY) {
                     mechanisms.raiseFlower();
                 }
                 if (runPathTo(this::buildParkPath, getParkPose(), SHOOT2_TO_PARK_TIMEOUT)) {
@@ -1326,6 +1365,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             }
         }
         pathState = getFirstState();
+        driveLog = new DriveLog(hardwareMap, getClass().getSimpleName());
     }
 
     @Override
@@ -1400,6 +1440,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             hive.update();
         }
         statePathUpdate();
+        driveLog.record(opModeTimer.seconds(), pathState.toString(), pathTimer.seconds(), follower);
+        // Here, not in statePathUpdate, so autos that replace a state (SafeAuto's park transfer) still raise it
+        if (flowerRaisePending && pathTimer.seconds() >= FLOWER_RAISE_DELAY) {
+            flowerRaisePending = false;
+            mechanisms.raiseFlower();
+        }
         mechanisms.update();
         // Kept up to date every loop so teleop gets the pose even if stop() is skipped
         Pose pose = follower.pose();
@@ -1445,6 +1491,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         if (hive != null) {
             hive.stop();
         }
+        if (driveLog != null) driveLog.save();
     }
 
     // Pose at (x, y) turned so the shooter faces our CELL on that side, from the teleop aim math
