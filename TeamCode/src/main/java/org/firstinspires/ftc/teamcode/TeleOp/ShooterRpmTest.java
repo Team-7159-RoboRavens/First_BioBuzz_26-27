@@ -6,7 +6,7 @@ import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 
 // Spins only the "shooter" motor, no Robot class
-// g1: dpad up +1000, dpad right +100, Y +10, B +5, A +1, dpad down = 0
+// g1: dpad up +1000, dpad right +100, Y +10, B +1, A -20, dpad down = 0
 @TeleOp(name = "ShooterRpmTest", group = "Tuning")
 public class ShooterRpmTest extends LinearOpMode {
     // 28 for a bare goBILDA/REV motor, change if geared
@@ -31,8 +31,8 @@ public class ShooterRpmTest extends LinearOpMode {
             if (gamepad1.dpad_up && !lastUp) targetRpm += 1000;
             if (gamepad1.dpad_right && !lastRight) targetRpm += 100;
             if (gamepad1.y && !lastY) targetRpm += 10;
-            if (gamepad1.b && !lastB) targetRpm += 5;
-            if (gamepad1.a && !lastA) targetRpm += 1;
+            if (gamepad1.b && !lastB) targetRpm += 1;
+            if (gamepad1.a && !lastA) targetRpm = Math.max(0, targetRpm - 20);
             if (gamepad1.dpad_down && !lastDown) targetRpm = 0;
 
             lastUp = gamepad1.dpad_up;

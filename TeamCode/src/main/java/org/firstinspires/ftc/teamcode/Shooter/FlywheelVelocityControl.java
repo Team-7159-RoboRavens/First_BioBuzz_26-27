@@ -54,6 +54,9 @@ public class FlywheelVelocityControl {
     public static double MAX_I_POWER = 0.1;
     // ----------------------------------------
 
+    // false = never brakes, a lower target only coasts down (the autos' park drive)
+    public boolean allowBrake = true;
+
     private double integral = 0;
     private boolean boosting = false;
     private boolean braking = false;
@@ -97,7 +100,7 @@ public class FlywheelVelocityControl {
                 integral += KI * error * dt;
                 integral = Math.max(-MAX_I_POWER, Math.min(MAX_I_POWER, integral));
             }
-            double low = BRAKE_POWER < 0 ? BRAKE_POWER : MIN_POWER;
+            double low = BRAKE_POWER < 0 && allowBrake ? BRAKE_POWER : MIN_POWER;
             double power = lastFeedforward + RECOVERY_KP * error + integral;
             power = Math.max(low, Math.min(MAX_POWER, power));
             // For the test logs: at full power counts as boosting, below 0 as braking
@@ -111,9 +114,9 @@ public class FlywheelVelocityControl {
         } else if (error < BOOST_EXIT_RPM) {
             boosting = false;
         }
-        if (BRAKE_POWER < 0 && -error > BRAKE_ENTER_RPM) {
+        if (BRAKE_POWER < 0 && allowBrake && -error > BRAKE_ENTER_RPM) {
             braking = true;
-        } else if (-error < BRAKE_EXIT_RPM) {
+        } else if (!allowBrake || -error < BRAKE_EXIT_RPM) {
             braking = false;
         }
 

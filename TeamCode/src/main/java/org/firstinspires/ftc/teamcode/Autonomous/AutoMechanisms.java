@@ -27,6 +27,9 @@ public class AutoMechanisms {
     public static final double FLYWHEEL_D = 0.1;
     public static final double FLYWHEEL_F = 14.5;
 
+    // Flywheel RPM from the park drive to the end of every auto
+    public static final double PARK_RPM = 192;
+
     // Full power (the motor isn't reversed in auto, so negative pulls balls in)
     public static final double INTAKE_POWER = -1.0;
     // Intake power whenever the transfer spins, same as teleop
@@ -126,6 +129,11 @@ public class AutoMechanisms {
             intakeMotor.setPower(power);
             intakeSent = power;
         }
+    }
+
+    // false = a lower RPM only coasts down. Only the custom flywheel control, the hub PID always can brake
+    public void setFlywheelBrake(boolean allow) {
+        customFlywheel.getControl().allowBrake = allow;
     }
 
     public boolean isFlywheelRamping() {

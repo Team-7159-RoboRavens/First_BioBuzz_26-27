@@ -36,7 +36,8 @@ import java.util.Locale;
 //            hold a = transfer backwards, hold x flower, hold b = wiggle side to side to free a stuck flower,
 //            back = relocalize from the Limelight,
 //            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
-//            right stick all the way up = fixed RPM, all the way down = automatic RPM, y = turn the transfer about a
+//            right stick up / right / left / down = flywheel preset RPM until g1 aims (aiming always uses the
+//            automatic RPM, then goes back to right, the default), y = turn the transfer about a
 //            quarter turn (moves the balls up), left stick click = ball count 0.
 //            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
 //            left stick all the way left = the ball went in
@@ -157,13 +158,19 @@ public class WorkingBotButtonMap extends PinpointBM {
     // False = only the lines a driver needs (shot, modes, balls), set by the match teleops
     public boolean debugTelemetry = true;
     private int modelLoop = 0;
-    // RPM used with dpad up (the old fixed value), and when the automatic RPM can't be worked out
+    // RPM when the automatic RPM can't be worked out (no field position)
     public static double FIXED_RPM = 192;
-    // While not aiming the flywheel holds the standing RPM for the robot's distance, but never for farther than this,
-    // inches. It used to follow the distance, so coming back from the loading side it was up to 27 RPM over at the RT
-    // press (p90) and had to slow down. Speeding up is quick, slowing down isn't. The RPM is flat 186-195 from 30 to
-    // 48 in, then about +1.2 per inch. 0 = the old way (this loop's shot RPM)
-    public static double PRESPIN_MAX_DISTANCE = 48;
+    // g2 right stick presets while g1 isn't aiming, held until g1 aims (2026-12-09, from teleop shot targets 12-04
+    // to 12-07: close 186-193, mid about 200, a few 216-218, far 238-240)
+    // Lowest at right, going up clockwise (right, down, left, up)
+    // Right = ThreeCycleAutoBase.FIRST_SHOT_RPM, the preload volley. Also the RPM while not aiming with no preset
+    public static double PRESET_RIGHT_RPM = 191;
+    // Down = mid field
+    public static double PRESET_DOWN_RPM = 200;
+    // Left = between mid field and far
+    public static double PRESET_LEFT_RPM = 218;
+    // Up = far zone
+    public static double PRESET_UP_RPM = 239;
 
     // ---------------- Tuning: Limelight ----------------
     // Most Limelight position solves per second, more just adds loop time
@@ -275,7 +282,6 @@ public class WorkingBotButtonMap extends PinpointBM {
     private int strafeDirection = 1;
 
     // Shooter modes, kept until the other button is pressed
-    private boolean automaticRPM = true;
     // True = RT / LT shoot by themselves when ready, false = only g2 right bumper feeds. g2 right stick click switches
     private boolean autoShootMode = true;
     // g2 left stick click last loop, for the ball count 0 press
@@ -1136,7 +1142,7 @@ public class WorkingBotButtonMap extends PinpointBM {
     }
 
     // Auto shoot mode, RT or LT held, the flywheel not on the spin up ramp, and a ball fed now would go in with room
-    // to spare (AutoShootCheck). The model's no shot verdict and simulation only count with automatic RPM
+    // to spare (AutoShootCheck). Never while g1 isn't aiming, even at a g2 preset RPM and pointed at the HIVE
     private boolean isAutoShootReady(double targetRPM) {
         if (!autoShootMode || !isAutoShootAllowed() || !lastAiming) {
             // Clears the last results
@@ -1146,7 +1152,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         KalmanPositionFilter.FieldPosition p = lastPosition;
         boolean inVolley = System.nanoTime() / 1e9 - lastShotSeconds <= FEED_LEAD_AFTER_SHOT_SECONDS;
         shootCheck.rpmLeadTime = inVolley ? FEED_LEAD_TIME : Double.NaN;
-        return shootCheck.isReady(shot, automaticRPM,
+        return shootCheck.isReady(shot, true,
                 p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
                 p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
                 robot.getShootRPM(), targetRPM, robot.isShooterRamping(), lastHeadingError);
@@ -1221,21 +1227,27 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // Shown on the Modes line
     protected String getRPMModeName() {
-        return automaticRPM ? "auto" : "fixed";
+        return lastAiming ? "auto" : String.format(Locale.US, "preset %s %.0f", PRESET_NAMES[presetDir], presetRPM());
     }
 
-    // Fixed or automatic RPM, set with g2's right stick in readG2Buttons(). ShootTestButtonMap replaces this
+    // This preset's RPM, read each loop so Dashboard changes count right away
+    private double presetRPM() {
+        switch (presetDir) {
+            case PRESET_DOWN: return PRESET_DOWN_RPM;
+            case PRESET_LEFT: return PRESET_LEFT_RPM;
+            case PRESET_UP: return PRESET_UP_RPM;
+            default: return PRESET_RIGHT_RPM;
+        }
+    }
+
+    // Aiming: always the automatic RPM. Not aiming: g2's preset, right when none was picked.
+    // ShootTestButtonMap replaces this
     protected double getShooterRPM() {
-        boolean shotValid = shot != null && shot.valid;
-        if (!automaticRPM || !shotValid) {
-            return FIXED_RPM;
+        if (!lastAiming) {
+            return presetRPM();
         }
-        if (!lastAiming && PRESPIN_MAX_DISTANCE > 0) {
-            // Not aiming: the robot is taken to have balls, so hold the standing RPM for where it will shoot from
-            double distance = Math.min(shot.openingDistance, PRESPIN_MAX_DISTANCE);
-            return ShotCalculator.modelTableRPM(distance, 0) + ShotCalculator.rpmOffset(distance);
-        }
-        return shot.rpm;
+        presetDir = PRESET_RIGHT;
+        return shot != null && shot.valid ? shot.rpm : FIXED_RPM;
     }
 
     // ShootTestButtonMap uses g2's dpad left / right for the RPM, so it turns the hand count buttons off (also g2 y's
@@ -1307,6 +1319,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
 
         // g2: a = transfer back, then left bumper = hold (no shooting), then right bumper = shoot
+        boolean transferStep = false;
         if (g2.a && !transferBackBlocked) {
             vals[2] = -SHOOT_TRANSFER_POWER;
             shooting = false;
@@ -1319,10 +1332,14 @@ public class WorkingBotButtonMap extends PinpointBM {
         } else if (System.nanoTime() < transferStepEndNanos) {
             // g2 y quarter turn
             vals[2] = SHOOT_TRANSFER_POWER;
+            transferStep = true;
         }
 
         updateBallCount(vals[0], vals[2]);
-        if (vals[2] != 0) {
+        if (transferStep) {
+            // g2 y preload: intake always full, the triggers don't change it
+            vals[1] = SHOOT_INTAKE_POWER;
+        } else if (vals[2] != 0) {
             // Transfer spinning: intake runs full by itself, g2 RT = slower, g2 LT = stopped. RT wins over LT
             if (g2.right_trigger > INTAKE_TRIGGER_PRESSED) {
                 vals[1] = SHOOT_INTAKE_SLOW_POWER;
@@ -1367,13 +1384,22 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ---------------- g2 buttons and shot tags ----------------
     // A dpad direction waits this long for x / y / b / a before it's dropped, seconds
     public static double TAG_TIMEOUT = 3;
-    // g2 right stick past this far up = fixed RPM, down = automatic RPM
+    // g2 right stick past this far in a direction = that preset RPM, back under STICK_REARM before the next
     // (sticks read -1 to 1 per axis; a full push at 45 deg reads about 0.7, so 0.7 still counts it)
     public static double RPM_STICK = 0.7;
     // g2 left stick past this far left = tag "in". It has to come back past STICK_REARM before it counts again
     public static double IN_STICK = 0.7;
     public static double STICK_REARM = 0.5;
     private boolean inStickDown = false;
+    private boolean rpmStickDown = false;
+    // When the right stick last came back to center, seconds
+    private double rpmStickReleased = Double.NEGATIVE_INFINITY;
+    // Seconds after the right stick comes back to center before another preset push counts
+    public static double RPM_STICK_LOCKOUT = 0.25;
+    // g2's preset, back to right when g1 aims
+    private static final int PRESET_RIGHT = 0, PRESET_DOWN = 1, PRESET_LEFT = 2, PRESET_UP = 3;
+    private static final String[] PRESET_NAMES = {"right", "down", "left", "up"};
+    private int presetDir = PRESET_RIGHT;
     // True (non-match teleops) = g2 dpad starts a shot tag, then x / y / b / a give how far off it was instead of
     // their normal use. Every press is logged in getTagEvents()
     public boolean tagShots = false;
@@ -1486,11 +1512,27 @@ public class WorkingBotButtonMap extends PinpointBM {
             g2Empty = true;
         }
         emptyButtonLast = g2.left_stick_button;
-        // Stick up is negative
-        if (g2.right_stick_y < -RPM_STICK) {
-            automaticRPM = false;
-        } else if (g2.right_stick_y > RPM_STICK) {
-            automaticRPM = true;
+        // Right stick picks a preset RPM, only while g1 isn't aiming. Once per push: holding it through an aim
+        // doesn't bring the preset back. Stick up is negative
+        // After a push it has to come back under STICK_REARM, then RPM_STICK_LOCKOUT must pass before the next push
+        // counts, so the stick springing back past center doesn't pick the opposite preset
+        double sx = g2.right_stick_x, sy = g2.right_stick_y;
+        double stick = Math.max(Math.abs(sx), Math.abs(sy));
+        double stickNow = System.nanoTime() / 1e9;
+        if (rpmStickDown) {
+            if (stick < STICK_REARM) {
+                rpmStickDown = false;
+                rpmStickReleased = stickNow;
+            }
+        } else if (stick > RPM_STICK && stickNow - rpmStickReleased >= RPM_STICK_LOCKOUT) {
+            rpmStickDown = true;
+            if (!lastAiming) {
+                if (Math.abs(sy) >= Math.abs(sx)) {
+                    presetDir = sy < 0 ? PRESET_UP : PRESET_DOWN;
+                } else {
+                    presetDir = sx > 0 ? PRESET_RIGHT : PRESET_LEFT;
+                }
+            }
         }
     }
 

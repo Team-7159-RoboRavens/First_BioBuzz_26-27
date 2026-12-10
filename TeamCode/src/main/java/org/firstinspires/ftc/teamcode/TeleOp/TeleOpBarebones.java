@@ -8,7 +8,7 @@ import org.firstinspires.ftc.teamcode.ButtonMaps.BarebonesBM;
 import org.firstinspires.ftc.teamcode.MotorPowers;
 
 // Drive only, field oriented from the Pinpoint heading, g1 back makes the current facing forward
-@TeleOp(name = "TeleOpBarebones")
+@TeleOp(name = "TeleOpBarebones", group = "Tuning")
 public class TeleOpBarebones extends OpMode {
     BarebonesRobot robot;
     BarebonesBM bm;

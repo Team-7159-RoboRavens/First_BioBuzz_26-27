@@ -17,8 +17,6 @@ public abstract class GardenCycleRedBase extends ThreeCycleRedBase {
         return PathState.RETURN_TO_SHOOT1;
     }
 
-    // No wait after a volley for the tip, the CELL is read again before the next volley there
-    @Override protected boolean waitForTipAfter(PathState shot) { return false; }
     // Its return volley waits for the CELL to be up instead of going around
     @Override protected boolean goAroundIfTipped() { return false; }
     // Back at the first shoot pose without seeing the HIVE, its CELL counts as down

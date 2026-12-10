@@ -49,6 +49,8 @@ public abstract class SimpleParkBase extends OpMode {
 
     private Follower follower;
     private List<LynxModule> hubs;
+    // Flywheel runs the whole auto at PARK_RPM
+    private AutoMechanisms mechanisms;
 
     protected abstract Pose getStartPose();
     protected abstract Pose getParkPose();
@@ -61,6 +63,7 @@ public abstract class SimpleParkBase extends OpMode {
             hub.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL);
         }
         follower = Constants.createFollower(hardwareMap);
+        mechanisms = new AutoMechanisms(hardwareMap);
         follower.setPose(getStartPose());
         TeleOpData.setAutoEndPose(getStartPose());
     }
@@ -69,6 +72,7 @@ public abstract class SimpleParkBase extends OpMode {
     public void start() {
         Pose start = getStartPose();
         follower.follow(line(start, getParkPose()).constant(start.heading()));
+        mechanisms.spinUpFlywheel(AutoMechanisms.PARK_RPM);
     }
 
     @Override
@@ -77,6 +81,7 @@ public abstract class SimpleParkBase extends OpMode {
             hub.clearBulkCache();
         }
         follower.update();
+        mechanisms.update();
         Pose pose = follower.pose();
         TeleOpData.setAutoEndPose(pose);
         telemetry.addData("busy", follower.isBusy());
@@ -91,5 +96,6 @@ public abstract class SimpleParkBase extends OpMode {
         // Teleop starts its field position from here
         TeleOpData.setAutoEndPose(follower.pose());
         follower.stop();
+        mechanisms.reset();
     }
 }

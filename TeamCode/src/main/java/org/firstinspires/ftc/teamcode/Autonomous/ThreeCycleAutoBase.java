@@ -97,8 +97,6 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final int BALLS_PER_VOLLEY = 4;
     // When the feed time runs out first, move left and back once to shake loose a stuck ball, then wait for it
     protected static final boolean JIGGLE_ENABLED = true;
-    // After a volley where the tip matters (waitForTipAfter), wait this long at most for our CELL to start tipping
-    protected static final double TIP_WAIT_TIME = 1.1;
     // Moves this far to the robot's left, then the same back to the right, no back and forth
     protected static final double JIGGLE_DISTANCE = 3;
     // Max seconds per jiggle move
@@ -188,8 +186,15 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double INTAKE1_TIME = 0.5;
     // Same as INTAKE2
     protected static final double EXTRA_PICKUP_TIME = 0.5;
-    // Leaving a flower, it is raised this many seconds into the drive away, so the robot is already moving
-    protected static final double FLOWER_RAISE_DELAY = 0.4;
+    // Leaving a flower the intake keeps running this long into the drive away (no longer wait at the flower)
+    protected static final double INTAKE_TAIL_TIME = 0.5;
+    // Leaving a flower, it is raised this many seconds into the drive away, same time the intake stops
+    protected static final double FLOWER_RAISE_DELAY = INTAKE_TAIL_TIME;
+    // The transfer spins for the last this many seconds of an intake, unless it already spins
+    protected static final double TRANSFER_TAIL_TIME = 0.35;
+    // Driving to a flower with no balls the transfer spins so no extra ball is kept (overpossession), stopping this
+    // many inches from the pickup end pose so the flower's balls stay in. Guessed
+    protected static final double EMPTY_TRANSFER_STOP_DISTANCE = 10;
     // How close to its end the intake path has to get before it counts as done (Pedro default is 0.025)
     protected static final double INTAKE_END_T = 0.01;
 
@@ -224,8 +229,6 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private int jiggleMove;
     private double jiggleWaitStart;
     private Pose jiggleCenter;
-    // When the wait for the HIVE to tip started, -1 while not waiting
-    private double tipWaitStart = -1;
     // Limelight relocalize state for the current volley, reset on every state change
     private enum RelocalizeStage { LOOKING, REAIMING, DONE }
     private RelocalizeStage relocalizeStage = RelocalizeStage.LOOKING;
@@ -266,6 +269,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private boolean countingThrough = false;
     // Raise the flower FLOWER_RAISE_DELAY into the next state (the drive away from it)
     private boolean flowerRaisePending = false;
+    // Auto time the drive away from a flower started, -1 when not in the intake tail
+    private double intakeTailStart = -1;
+    // All balls shot and no flower picked up since
+    private boolean empty = false;
 
     // Numbers for each finished path, shown on telemetry
     private final List<String> pathReports = new ArrayList<>();
@@ -365,13 +372,6 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Volleys that wait for the CELL they shoot at to be up
     protected boolean waitForUpBefore(PathState shot) {
         return shot == PathState.SHOOT_RETURN;
-    }
-
-    // Volleys followed by a wait for our CELL to start tipping, only where a later step reads that CELL's state.
-    // Off: the return after the garden pickup no longer reads it
-    protected boolean waitForTipAfter(PathState shot) {
-        return false;
-        // return shot == PathState.SHOOT_PRELOAD1 && returnIfNotTipped();
     }
 
     // Volleys that check the Limelight first. Return false for a shoot pose where the tags are never in view
@@ -560,6 +560,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     }
 
     // ---------------- Shooting ----------------
+
+    // No volleys left: PARK_RPM, coasting down to it instead of braking
+    protected void parkFlywheel() {
+        mechanisms.setFlywheelBrake(false);
+        mechanisms.spinUpFlywheel(AutoMechanisms.PARK_RPM);
+    }
 
     // Spins the flywheel to the RPM of the next volley, volley 3's as soon as volley 2 has started
     protected void primeFlywheel() {
@@ -751,9 +757,6 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Returns true when the volley is done, the flywheel keeps spinning for the next volley
     protected boolean runShoot(double feedTime) {
         double t = pathTimer.seconds();
-        if (tipWaitStart >= 0) {
-            return waitForTip(t);
-        }
         if (feedStartTime < 0) {
             // Runs alongside the spin up, the RPM it changes is used right away
             boolean placed = relocalizeForShot(t);
@@ -986,12 +989,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             mechanisms.intakeAndShoot();
         } else {
             mechanisms.intakeKeepFlywheel();
+            // Shot out, the drive to the next flower spins the transfer (travelEmpty)
+            empty = true;
         }
-        if (hive == null || !waitForTipAfter(pathState)) {
-            return true;
-        }
-        tipWaitStart = pathTimer.seconds();
-        return false;
+        return true;
     }
 
     // Counts balls shot on the drive from volley 2 into volley 3 (the transfer keeps feeding), for volley 3
@@ -1011,18 +1012,31 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         return FEED_THROUGH_2_TO_3 && pathState == PathState.SHOOT_PRELOAD2;
     }
 
-    // Stands still until our CELL here reads moving or down, or TIP_WAIT_TIME runs out
-    private boolean waitForTip(double t) {
-        // Read every loop so the tip is seen as soon as possible
-        hive.check();
-        int state = hive.getState(follower.pose().y());
-        boolean tipping = state == HiveTracker.MOVING || state == HiveTracker.DOWN;
-        if (!tipping && t - tipWaitStart < TIP_WAIT_TIME) {
-            return false;
+    // Driving to a flower with no balls: transfer on so a ball picked up on the way goes through, off near the flower
+    private void travelEmpty(Pose flower) {
+        Pose p = follower.pose();
+        if (empty && Math.hypot(p.x() - flower.x(), p.y() - flower.y()) > EMPTY_TRANSFER_STOP_DISTANCE) {
+            mechanisms.intakeAndShoot();
+        } else {
+            mechanisms.intakeKeepFlywheel();
         }
-        Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s tip wait done after %.2fs, CELL is %s",
-                pathState, t - tipWaitStart, HiveTracker.name(state)));
-        return true;
+    }
+
+    // Leaving a flower the intake runs INTAKE_TAIL_TIME into the drive away, the transfer its last TRANSFER_TAIL_TIME
+    private void runIntakeTail() {
+        if (intakeTailStart < 0 || pathState == PathState.DONE) {
+            return;
+        }
+        double tail = opModeTimer.seconds() - intakeTailStart;
+        if (tail >= INTAKE_TAIL_TIME) {
+            intakeTailStart = -1;
+            mechanisms.resetFeeder();
+            mechanisms.stopIntake();
+        } else if (tail >= INTAKE_TAIL_TIME - TRANSFER_TAIL_TIME) {
+            mechanisms.intakeAndShoot();
+        } else {
+            mechanisms.intakeKeepFlywheel();
+        }
     }
 
     // Move 0 goes JIGGLE_DISTANCE to the robot's left, move 1 back to where it shot from
@@ -1085,6 +1099,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case SHOOT_POS1_SHOOT_POS_1_1:
+                travelEmpty(getIntakePose());
                 if (runPathTo(() -> lineTo(getFirstShotPose(), getShootPose1_1()), getShootPose1_1(),
                         SHOOT1_TO_SHOOT1_1_TIMEOUT)) {
                     setPathState(PathState.SHOOT_POS1_1_INTAKE_POS);
@@ -1092,16 +1107,19 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case SHOOT_POS1_1_INTAKE_POS:
+                travelEmpty(getIntakePose());
                 if (runPathTo(this::buildIntakePath, getIntakePose(), SHOOT1_1_TO_INTAKE_TIMEOUT)) {
                     setPathState(PathState.INTAKE1);
                 }
                 break;
 
             case INTAKE1:
+                empty = false;
                 mechanisms.intakeKeepFlywheel();
                 if (pathTimer.seconds() >= INTAKE1_TIME) {
-                    // Raised once the drive away has started
+                    // Raised once the drive away has started, the intake keeps going into it
                     flowerRaisePending = true;
+                    intakeTailStart = opModeTimer.seconds();
                     setPathState(afterGardenIntake());
                 }
                 break;
@@ -1122,7 +1140,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
             case BACK_TO_LOWER:
                 // Out from the wall first, the flower can't lower at the first shoot pose
-                mechanisms.intakeKeepFlywheel();
+                travelEmpty(getPreShootPose2());
                 primeFlywheel();
                 if (runPathTo(() -> lineTo(here, getBackLowerPose()), getBackLowerPose(), BACK_TO_LOWER_TIMEOUT)) {
                     mechanisms.lowerFlower();
@@ -1131,7 +1149,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case BACK_LOWER_WAIT:
-                mechanisms.intakeKeepFlywheel();
+                travelEmpty(getPreShootPose2());
                 primeFlywheel();
                 if (pathTimer.seconds() >= FLOWER_LOWER_TIME) {
                     setPathState(PathState.BACK_TO_PICKUP);
@@ -1140,7 +1158,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
             case BACK_TO_PICKUP:
                 // From the lower pose to the flower next to it, then PRE_SHOOT_POS2_SHOOT_POS2 picks it up
-                mechanisms.intakeKeepFlywheel();
+                travelEmpty(getPreShootPose2());
                 primeFlywheel();
                 if (runPathTo(() -> lineTo(here, getPreShootPose2()), getPreShootPose2(), BACK_TO_PICKUP_TIMEOUT)) {
                     mechanisms.lowerFlower();
@@ -1155,6 +1173,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case PRE_SHOOT_POS2_SHOOT_POS2:
+                empty = false;
                 if (feedingThrough) {
                     mechanisms.intakeAndShoot();
                     if (countingThrough) {
@@ -1203,7 +1222,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case SHOOT_RETURN:
-                if (feedStartTime < 0 && tipWaitStart < 0 && hasTippedHere()) {
+                if (feedStartTime < 0 && hasTippedHere()) {
                     Log.i("ThreeCycleAutoBase", "first shoot CELL tipped after all, going around to pre-shoot pose 2");
                     setPathState(PathState.TIPPED_TO_SHOOT2);
                     break;
@@ -1229,7 +1248,13 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case EXTRA_APPROACH:
-                runExtraIntake();
+                // Like runExtraIntake, but the transfer spins on the way
+                if (afterExtraPickup() == PathState.SHOOT_POS2_PARK_POS) {
+                    parkFlywheel();
+                } else {
+                    primeFlywheel();
+                }
+                travelEmpty(getExtraIntakeEndPose());
                 if (pathTimer.seconds() > getExtraLowerDelay()) {
                     mechanisms.lowerFlower();
                 }
@@ -1241,6 +1266,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 break;
 
             case EXTRA_INTAKE:
+                empty = false;
                 runExtraIntake();
                 if (runPathTo(() -> lineTo(getExtraApproachPose(), getExtraIntakeEndPose()),
                         getExtraIntakeEndPose(), EXTRA_INTAKE_TIMEOUT)) {
@@ -1252,6 +1278,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 runExtraIntake();
                 if (pathTimer.seconds() >= EXTRA_PICKUP_TIME) {
                     extraDone = true;
+                    intakeTailStart = opModeTimer.seconds();
                     setPathState(afterExtraPickup());
                 }
                 break;
@@ -1261,13 +1288,20 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 if (pathTimer.seconds() > FLOWER_RAISE_DELAY) {
                     mechanisms.raiseFlower();
                 }
+                parkFlywheel();
+                if (empty) {
+                    mechanisms.intakeAndShoot();
+                }
                 if (runPathTo(this::buildParkPath, getParkPose(), SHOOT2_TO_PARK_TIMEOUT)) {
                     setPathState(PathState.DONE);
                 }
                 break;
 
             case DONE:
-                mechanisms.reset();
+                // Flywheel stays on until the auto ends
+                mechanisms.resetFeeder();
+                mechanisms.stopIntake();
+                parkFlywheel();
                 if (!follower.isBusy()) {
                     follower.stop();
                 }
@@ -1302,10 +1336,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
     }
 
-    // Keeps the flywheel up only if these balls get shot
+    // Volley RPM if these balls get shot, otherwise the park RPM
     private void runExtraIntake() {
         if (afterExtraPickup() == PathState.SHOOT_POS2_PARK_POS) {
-            mechanisms.intake();
+            mechanisms.intakeKeepFlywheel();
+            parkFlywheel();
         } else {
             mechanisms.intakeKeepFlywheel();
             primeFlywheel();
@@ -1317,7 +1352,6 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         pathState = newState;
         pathStarted = false;
         feedStartTime = -1;
-        tipWaitStart = -1;
         relocalizeStage = RelocalizeStage.LOOKING;
         relocalizeStartTime = -1;
         rpmCorrection = 0;
@@ -1425,6 +1459,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         here = getStartPose();
         extraDone = false;
         feedingThrough = false;
+        intakeTailStart = -1;
+        empty = false;
+        mechanisms.setFlywheelBrake(true);
         setPathState(getFirstState());
     }
 
@@ -1446,6 +1483,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             flowerRaisePending = false;
             mechanisms.raiseFlower();
         }
+        runIntakeTail();
         mechanisms.update();
         // Kept up to date every loop so teleop gets the pose even if stop() is skipped
         Pose pose = follower.pose();
