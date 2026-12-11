@@ -62,8 +62,11 @@ public abstract class TeleOpWorkingBot extends OpMode{
     private final double[] sectionMs = new double[6];
     private final int[] limelightRow = new int[4];
     private final double[] counterRejects = new double[3];
-    // The battery read is its own hub command and only shows on telemetry / the log, so it is read twice a second
-    private static final double VOLTAGE_READ_SECONDS = 0.5;
+    private final double[] limelightError = new double[4];
+    // Battery reads for the flywheel's voltage compensation, telemetry and the log
+    // Each read is its own hub command (a few ms). 2026-12-09: a feed sags the battery ~1 V, but a PC sim of 0.1 s
+    // reads changed the RPM at the next feed by under 0.2 RPM rms (within noise), so kept at 0.5
+    public static double VOLTAGE_READ_SECONDS = 0.5;
     private final ElapsedTime voltageTimer = new ElapsedTime();
     private boolean haveVoltage = false;
 
@@ -155,9 +158,9 @@ public abstract class TeleOpWorkingBot extends OpMode{
         if (loopMs > maxLoopMs) maxLoopMs = loopMs;
         // Bulk cached, read once for the log and telemetry
         double shootRPM = robot.getShootRPM();
+        // The flywheel's voltage compensation needs this even without the log
+        readVoltageIfDue();
         if (frameCount % LOG_EVERY == 0) {
-            // The flywheel's voltage compensation needs this even without the log
-            readVoltageIfDue();
             if (isLogging()) {
                 logSample(shootRPM);
             }
@@ -192,7 +195,7 @@ public abstract class TeleOpWorkingBot extends OpMode{
         partMaxMs[part] = Math.max(partMaxMs[part], nanos / 1e6);
     }
 
-    // Battery voltage for the flywheel and telemetry, twice a second (each read is its own hub command)
+    // Battery voltage for the flywheel and telemetry, every VOLTAGE_READ_SECONDS (each read is its own hub command)
     private void readVoltageIfDue() {
         if (!haveVoltage || voltageTimer.seconds() >= VOLTAGE_READ_SECONDS) {
             lastVoltage = controlHubVoltageSensor.getVoltage();
@@ -231,6 +234,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // it answers = no frames), ll_frames frames with tags solved, ll_used poses the filter took, ll_tags most
             // tags in one frame, ll_pipe pipeline of the latest result, ll_why why the last solved frame wasn't used
             // (no tags, not HIVE ids, camera height off, CELL moving, heading check, tilt, outlier).
+            // ll_err_x, ll_err_y Limelight minus the filter's estimate when the image was taken (in), ll_err_head_deg tag
+            // heading minus odometry heading, ll_dist tag distance (in), means over the row's frames, blank with none
             // ShotCounter dips that didn't count since the last row: sc_slow RPM sagged slowly (MAX_DROP_TIME), sc_low_amps
             // current under CONFIRM_AMPS, sc_amps the highest current read in those
             String status = bm.getLimelightStatus();
@@ -240,7 +245,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
                     + "pinpoint_ms,position_ms,aim_ms,buttonmap_ms,output_ms,aiming,feed,"
                     + "limelight_ms,slip_ms,filter_ms,tune_ms,drive_ms,flywheel_ms,intake_ms,servo_ms,rest_ms,inside_ms,sdk_ms,"
                     + "shots_counted,sim_gap,needed_gap,best_gap,release_rpm,model_held,no_shot_blocked,"
-                    + "ll_conn,ll_results,ll_frames,ll_used,ll_tags,ll_pipe,ll_why,sc_slow,sc_low_amps,sc_amps\n");
+                    + "ll_conn,ll_results,ll_frames,ll_used,ll_tags,ll_pipe,ll_why,sc_slow,sc_low_amps,sc_amps,"
+                    + "ll_err_x,ll_err_y,ll_err_head_deg,ll_dist\n");
         }
         logFormatter.format("%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.2f,%.1f,%d,%d",
                 matchTime.seconds(), lastVoltage, maxLoopSinceLog(), mp.lf, mp.rf, mp.lb, mp.rb,
@@ -285,6 +291,13 @@ public abstract class TeleOpWorkingBot extends OpMode{
                 limelightRow[2], limelightRow[3], bm.getLimelightPipeline(), why);
         bm.takeShotCounterRejects(counterRejects);
         logFormatter.format(",%.0f,%.0f,%.2f", counterRejects[0], counterRejects[1], counterRejects[2]);
+        bm.takeLimelightErrorRow(limelightError);
+        for (int i = 0; i < 4; i++) {
+            log.append(',');
+            if (!Double.isNaN(limelightError[i])) {
+                logFormatter.format(i == 3 ? "%.1f" : "%.3f", limelightError[i]);
+            }
+        }
         log.append('\n');
         maxButtonMapMs = 0;
         maxOutputMs = 0;

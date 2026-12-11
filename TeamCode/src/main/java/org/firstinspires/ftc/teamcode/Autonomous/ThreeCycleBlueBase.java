@@ -34,7 +34,8 @@ public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     // Extra flower on the park wall, set by hand so the 3.5 in shoot 2 shift doesn't push the pickup into the wall
     // 2026-12-08: was (131.0599, 98.3556). Stopped against the wall at (125.3-126.3, 97.3-98.1) and timed out (2 s)
     // in all 3 12-05 / 12-07 runs. Now where it stops, no farther out, so it still touches the flower
-    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(125.8, 97.6, Math.toRadians(10));
+    // 2026-12-10: x 125.8 -> 1 in closer to the wall (driver's request). A stall at the wall now counts as there
+    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(126.8, 97.6, Math.toRadians(10));
     // Was (128.6621, 96.5547), the robot turned into the flower that close to the wall
     protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
     protected static final Pose EXTRA_PARK_CONTROL = new Pose(119.4599, 73.3556);

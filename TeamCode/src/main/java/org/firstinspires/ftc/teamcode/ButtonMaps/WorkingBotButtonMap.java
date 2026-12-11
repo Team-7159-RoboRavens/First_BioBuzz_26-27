@@ -10,11 +10,8 @@ import org.firstinspires.ftc.teamcode.Limelight.LimelightBlue;
 import org.firstinspires.ftc.teamcode.Limelight.calculatePosition;
 import org.firstinspires.ftc.teamcode.Localization.KalmanPositionFilter;
 import org.firstinspires.ftc.teamcode.Localization.SlipDetector;
+import org.firstinspires.ftc.teamcode.Localization.HubTilt;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
-import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
-import com.qualcomm.robotcore.hardware.IMU;
-import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
-import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
 import org.firstinspires.ftc.teamcode.MotorPowers;
 import org.firstinspires.ftc.teamcode.Robot;
 import org.firstinspires.ftc.teamcode.BallCounter;
@@ -35,13 +32,13 @@ import java.util.Locale;
 //            Right bumper = shoot (transfer, full power), hold left bumper = stop shooting,
 //            hold a = transfer backwards, hold x flower, hold b = wiggle side to side to free a stuck flower,
 //            back = relocalize from the Limelight,
-//            right stick click = switch between auto shoot and normal shoot (g2 right bumper only),
+//            right stick click = flywheel RPM by distance until g1 next presses RT or LT (or a preset is picked),
 //            right stick up / right / left / down = flywheel preset RPM until g1 aims (aiming always uses the
 //            automatic RPM, then goes back to right, the default), y = turn the transfer about a
 //            quarter turn (moves the balls up), left stick click = ball count 0.
 //            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
 //            left stick all the way left = the ball went in
-public class WorkingBotButtonMap extends PinpointBM {
+public class  WorkingBotButtonMap extends PinpointBM {
     // ---------------- Tuning: turning to aim ----------------
     // Turn power per radian of aim error. Higher = snappier aim, too high wobbles around the target
     // 2026-12-08: 1.2 -> 1.5. Teleop logs 12-04 to 12-07 standing still: almost no overshoot, but 5-10 deg took 0.52 s
@@ -81,9 +78,9 @@ public class WorkingBotButtonMap extends PinpointBM {
     public static double OUTTAKE_FULL_TRIGGER = 0.95;
     // Triggers past this count as pressed
     public static double INTAKE_TRIGGER_PRESSED = 0.1;
-    // g2 y runs the transfer forward this long, about a quarter turn, seconds. Guessed (the servo's speed isn't
-    // known): time one full turn at full power and use a quarter of it
-    public static double TRANSFER_STEP_SECONDS = 0.15;
+    // g2 y runs the transfer forward this long (the preload), seconds
+    // 2026-12-10: 0.15 -> 0.35, same as the autos' TRANSFER_TAIL_TIME
+    public static double TRANSFER_STEP_SECONDS = 0.35;
     private long transferStepEndNanos = 0;
     // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
     private final AutoShootCheck shootCheck = new AutoShootCheck();
@@ -98,6 +95,13 @@ public class WorkingBotButtonMap extends PinpointBM {
     // ball may already sit high and leave in 0.28 s, so it uses RELEASE_DELAY
     public static double FEED_LEAD_AFTER_SHOT_SECONDS = 3;
     private double lastShotSeconds = Double.NEGATIVE_INFINITY;
+    // Auto shoot also waits until the robot is within this many degrees of the aim and turning less than this many
+    // deg/s faster or slower than the aim heading moves. 2026-12-10: the shot check takes the turn rate as constant,
+    // so it fed while swinging in 13-30 deg off at 100-170 deg/s (12 of 43 volleys), but the turn slows near the aim
+    // and creeps the last 3-5 deg, so the first balls left 3-4 deg off (23:47 run, balls 17-18 and 26-27).
+    // 180 / 1000 turns it off
+    public static double FEED_MAX_AIM_ERROR_DEG = 4;
+    public static double FEED_MAX_TURN_RATE_DPS = 45;
     public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
@@ -137,13 +141,13 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // ---------------- Tuning: wiggle (g2 b) ----------------
     // Goes this far right first, then twice this far left, then twice this far right, and so on (inches)
-    public static double WIGGLE_DISTANCE = 1.5;
-    // Power per inch from the wiggle target, the most and least power used. Raise the max for a harder shake
-    public static double WIGGLE_KP = 0.25;
-    public static double WIGGLE_MAX_POWER = 0.6;
-    public static double WIGGLE_MIN_POWER = 0.15;
-    // Turns around this close to the target, inches
-    public static double WIGGLE_TOLERANCE = 0.3;
+    // 2026-12-09: 1.5 -> 2.5
+    public static double WIGGLE_DISTANCE = 2.5;
+    // Power toward the wiggle target until this close, then none (the drive motors brake), inches
+    public static double WIGGLE_MAX_POWER = 1.0;
+    public static double WIGGLE_COAST_DISTANCE = 1.0;
+    // Turns around this close to the target or once past it, inches
+    public static double WIGGLE_TOLERANCE = 0.5;
     // Turns around after this many seconds even if it didn't get there (stuck on the flower)
     public static double WIGGLE_LEG_TIMEOUT = 0.5;
 
@@ -222,10 +226,8 @@ public class WorkingBotButtonMap extends PinpointBM {
     private final SlipDetector slipDetector = new SlipDetector();
     private final DcMotorEx[] driveMotors;
     private final double[] wheelVelocities = new double[4];
-    // Control Hub IMU, null if not found. Pitch and roll at the first read are the level values
-    private final IMU imu;
-    private boolean haveLevel = false;
-    private double levelPitchDeg, levelRollDeg;
+    // Control Hub IMU, either config type. The first read is level
+    private final HubTilt hubTilt;
     private double tiltDeg = 0;
     private boolean tilted = false;
     // Remade only at init, when the start pose changes
@@ -304,6 +306,10 @@ public class WorkingBotButtonMap extends PinpointBM {
     // wasn't used. The log could only tell "no pose" before, not whether there was no frame, no tag or a check said no
     private int rowResults, rowFrames, rowUsed, rowMaxTags;
     private String rowWhy = "";
+    // Limelight pose minus the filter's estimate at image time, summed over the row's poses the filter weighed (used or
+    // rejected), for takeLimelightErrorRow. Heading only from frames whose heading came from the tags
+    private double rowErrX, rowErrY, rowErrHeading, rowErrDistance;
+    private int rowErrCount, rowErrHeadingCount;
     // getStatus() at init (pipeline, type, fps), empty until it answers
     private String limelightStatus = "";
     private long lastStatusNanos = 0;
@@ -362,17 +368,10 @@ public class WorkingBotButtonMap extends PinpointBM {
             allMotors &= m != null;
         }
         driveMotors = allMotors ? motors : null;
-        IMU hubImu = USE_TILT_CHECK ? op.hardwareMap.tryGet(IMU.class, "imu") : null;
-        if (hubImu != null) {
-            // Hub stands on the right side at the back, USB ports up, motor ports toward the center. Only the size
-            // of the tilt is used, so it works the same if the logo really faces forward
-            hubImu.initialize(new IMU.Parameters(new RevHubOrientationOnRobot(
-                    RevHubOrientationOnRobot.LogoFacingDirection.BACKWARD,
-                    RevHubOrientationOnRobot.UsbFacingDirection.UP)));
-        } else if (USE_TILT_CHECK) {
-            initNotes.add("Control Hub IMU not found, no tilt check");
+        hubTilt = USE_TILT_CHECK ? new HubTilt(op.hardwareMap) : null;
+        if (hubTilt != null && !hubTilt.isFound()) {
+            initNotes.add("Control Hub IMU not in the config, no tilt check");
         }
-        imu = hubImu;
         // Level is how the robot sits at init (the floor and hub mount are never quite flat)
         updateTilt();
         for (String note : initNotes) {
@@ -547,6 +546,12 @@ public class WorkingBotButtonMap extends PinpointBM {
 
         boolean strafeHeld = isStrafeHeld();
         boolean aimHeld = g1.right_trigger > TRIGGER_PRESSED;
+        // A new g1 RT / LT press ends g2's distance RPM
+        boolean g1TriggerHeld = aimHeld || g1.left_trigger > TRIGGER_PRESSED;
+        if (g1TriggerHeld && !g1TriggerLast) {
+            distanceRPM = false;
+        }
+        g1TriggerLast = g1TriggerHeld;
         boolean aiming = (strafeHeld || aimHeld) && fieldPoseKnown;
         lastAiming = aiming;
         if (!strafeHeld || driverTranslating) {
@@ -644,7 +649,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         if (debugTelemetry) {
             telemetry.addData("Position", "sd %.2f in, wheels vs pods %.1f in/s%s", positionFilter.getPositionSigma(),
                     slipDetector.getDifference(), slipDetector.isSlipping() ? ", SLIPPING" : "");
-            if (imu != null) {
+            if (hubTilt != null && hubTilt.isFound()) {
                 telemetry.addData("Tilt", "%.1f deg%s", tiltDeg, tilted ? ", TILTED (Limelight skipped)" : "");
             }
             telemetry.addData("Loop", "%.1f ms, avg %.1f ms, max %.1f ms",
@@ -748,15 +753,16 @@ public class WorkingBotButtonMap extends PinpointBM {
             wiggleLegStartNanos = now;
         }
         double along = (position.xInches - wiggleStartX) * wiggleRightX + (position.yInches - wiggleStartY) * wiggleRightY;
-        double error = wiggleSide * WIGGLE_DISTANCE - along;
+        // Inches still to go toward this side's target, below 0 once past it
+        double toGo = WIGGLE_DISTANCE - wiggleSide * along;
         boolean legTimedOut = (now - wiggleLegStartNanos) / 1_000_000_000.0 > WIGGLE_LEG_TIMEOUT;
-        if (Math.abs(error) < WIGGLE_TOLERANCE || legTimedOut) {
+        if (toGo < WIGGLE_TOLERANCE || legTimedOut) {
             wiggleSide = -wiggleSide;
             wiggleLegStartNanos = now;
-            error = wiggleSide * WIGGLE_DISTANCE - along;
+            toGo = WIGGLE_DISTANCE - wiggleSide * along;
         }
-        double power = Math.max(WIGGLE_MIN_POWER, Math.min(WIGGLE_MAX_POWER, Math.abs(error) * WIGGLE_KP));
-        power = Math.copySign(power, error);
+        // Full power until WIGGLE_COAST_DISTANCE from the target, then none
+        double power = toGo > WIGGLE_COAST_DISTANCE ? wiggleSide * WIGGLE_MAX_POWER : 0;
         fieldPowerX = wiggleRightX * power;
         fieldPowerY = wiggleRightY * power;
     }
@@ -933,22 +939,15 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // Reads the Control Hub IMU (slow, so only when a Limelight frame is used) and checks the tilt from level
     private void updateTilt() {
-        if (imu == null || !USE_TILT_CHECK) {
+        if (hubTilt == null || !USE_TILT_CHECK) {
             tilted = false;
             return;
         }
-        YawPitchRollAngles angles = imu.getRobotYawPitchRollAngles();
-        double pitch = angles.getPitch(AngleUnit.DEGREES);
-        double roll = angles.getRoll(AngleUnit.DEGREES);
-        if (!Double.isFinite(pitch) || !Double.isFinite(roll)) {
+        double tilt = hubTilt.readTiltDeg();
+        if (!Double.isFinite(tilt)) {
             return;
         }
-        if (!haveLevel) {
-            levelPitchDeg = pitch;
-            levelRollDeg = roll;
-            haveLevel = true;
-        }
-        tiltDeg = Math.hypot(pitch - levelPitchDeg, roll - levelRollDeg);
+        tiltDeg = tilt;
         tilted = tiltDeg > TILT_LIMIT_DEG;
     }
 
@@ -1025,6 +1024,16 @@ public class WorkingBotButtonMap extends PinpointBM {
                 rowUsed++;
             } else if (result == KalmanPositionFilter.LIMELIGHT_REJECTED) {
                 rowWhy = "outlier";
+            }
+            if (result == KalmanPositionFilter.LIMELIGHT_USED || result == KalmanPositionFilter.LIMELIGHT_REJECTED) {
+                rowErrX += positionFilter.getLastResidualX();
+                rowErrY += positionFilter.getLastResidualY();
+                rowErrDistance += limelightPosition.lastTagDistanceInches;
+                rowErrCount++;
+                if (limelightPosition.lastHeadingFromTags) {
+                    rowErrHeading += Math.toDegrees(positionFilter.getLastResidualHeading());
+                    rowErrHeadingCount++;
+                }
             }
         }
         if (limelight != null) {
@@ -1152,10 +1161,14 @@ public class WorkingBotButtonMap extends PinpointBM {
         KalmanPositionFilter.FieldPosition p = lastPosition;
         boolean inVolley = System.nanoTime() / 1e9 - lastShotSeconds <= FEED_LEAD_AFTER_SHOT_SECONDS;
         shootCheck.rpmLeadTime = inVolley ? FEED_LEAD_TIME : Double.NaN;
-        return shootCheck.isReady(shot, true,
+        boolean ready = shootCheck.isReady(shot, true,
                 p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
                 p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
                 robot.getShootRPM(), targetRPM, robot.isShooterRamping(), lastHeadingError);
+        double aimRate = shot != null && shot.valid ? shot.headingRate : 0;
+        boolean settled = Math.abs(lastHeadingError) <= Math.toRadians(FEED_MAX_AIM_ERROR_DEG)
+                && Math.abs(turnRate - aimRate) <= Math.toRadians(FEED_MAX_TURN_RATE_DPS);
+        return ready && settled;
     }
 
     // This loop's simulated gap for a ball fed now and the gap auto shoot needs, inches. NaN when not simulated
@@ -1208,6 +1221,16 @@ public class WorkingBotButtonMap extends PinpointBM {
         rowWhy = "";
         return why;
     }
+    // For the teleop log row: mean Limelight minus estimate {x in, y in, tag heading minus odometry heading deg, tag
+    // distance in} over the row's frames (NaN with none), then starts over
+    public void takeLimelightErrorRow(double[] out) {
+        out[0] = rowErrCount > 0 ? rowErrX / rowErrCount : Double.NaN;
+        out[1] = rowErrCount > 0 ? rowErrY / rowErrCount : Double.NaN;
+        out[2] = rowErrHeadingCount > 0 ? rowErrHeading / rowErrHeadingCount : Double.NaN;
+        out[3] = rowErrCount > 0 ? rowErrDistance / rowErrCount : Double.NaN;
+        rowErrX = rowErrY = rowErrHeading = rowErrDistance = 0;
+        rowErrCount = rowErrHeadingCount = 0;
+    }
     public boolean isLimelightConnected() { return limelight != null && limelight.isConnected(); }
     public int getLimelightPipeline() { return limelight != null ? limelight.getResultPipeline() : -1; }
     public String getLimelightStatus() { return limelightStatus; }
@@ -1227,7 +1250,9 @@ public class WorkingBotButtonMap extends PinpointBM {
 
     // Shown on the Modes line
     protected String getRPMModeName() {
-        return lastAiming ? "auto" : String.format(Locale.US, "preset %s %.0f", PRESET_NAMES[presetDir], presetRPM());
+        if (lastAiming) return "auto";
+        if (distanceRPM) return "distance";
+        return String.format(Locale.US, "preset %s %.0f", PRESET_NAMES[presetDir], presetRPM());
     }
 
     // This preset's RPM, read each loop so Dashboard changes count right away
@@ -1240,10 +1265,14 @@ public class WorkingBotButtonMap extends PinpointBM {
         }
     }
 
-    // Aiming: always the automatic RPM. Not aiming: g2's preset, right when none was picked.
+    // Aiming: always the automatic RPM. Not aiming: the RPM for the distance after a g2 right stick click (the
+    // preset without a field position), otherwise g2's preset, right when none was picked.
     // ShootTestButtonMap replaces this
     protected double getShooterRPM() {
         if (!lastAiming) {
+            if (distanceRPM && shot != null && shot.valid) {
+                return shot.rpm;
+            }
             return presetRPM();
         }
         presetDir = PRESET_RIGHT;
@@ -1415,6 +1444,9 @@ public class WorkingBotButtonMap extends PinpointBM {
     private boolean wiggleBlocked = false;
     // g2 right stick click last loop, for the shoot mode switch
     private boolean modeButtonLast = false;
+    // g2 right stick click turns it on: RPM by distance while not aiming, until g1's next RT / LT press
+    private boolean distanceRPM = false;
+    private boolean g1TriggerLast = false;
     private int pendingDirection = 0;
     private double pendingSince = 0;
     private int tagCount = 0;
@@ -1482,9 +1514,9 @@ public class WorkingBotButtonMap extends PinpointBM {
         if (!g2.b) {
             wiggleBlocked = false;
         }
-        // Right stick click switches between auto shoot and normal shoot
+        // Right stick click = RPM by distance until g1 next presses RT or LT
         if (g2.right_stick_button && !modeButtonLast) {
-            autoShootMode = !autoShootMode;
+            distanceRPM = true;
         }
         modeButtonLast = g2.right_stick_button;
         // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake)
@@ -1527,6 +1559,7 @@ public class WorkingBotButtonMap extends PinpointBM {
         } else if (stick > RPM_STICK && stickNow - rpmStickReleased >= RPM_STICK_LOCKOUT) {
             rpmStickDown = true;
             if (!lastAiming) {
+                distanceRPM = false;
                 if (Math.abs(sy) >= Math.abs(sx)) {
                     presetDir = sy < 0 ? PRESET_UP : PRESET_DOWN;
                 } else {

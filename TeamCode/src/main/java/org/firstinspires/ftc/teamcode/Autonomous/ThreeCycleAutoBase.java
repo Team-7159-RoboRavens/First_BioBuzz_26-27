@@ -95,12 +95,18 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // A volley ends early once this many balls are counted from flywheel RPM dips (Shooter/ShotCounter)
     protected static final int BALLS_PER_VOLLEY = 4;
-    // When the feed time runs out first, move left and back once to shake loose a stuck ball, then wait for it
+    // When the feed time runs out first, move right and back once to shake loose a stuck ball, then wait for it
     protected static final boolean JIGGLE_ENABLED = true;
-    // Moves this far to the robot's left, then the same back to the right, no back and forth
+    // Moves this far to the robot's right, then the same back to the left, no back and forth
     protected static final double JIGGLE_DISTANCE = 3;
-    // Max seconds per jiggle move
-    protected static final double JIGGLE_MOVE_TIMEOUT = 0.6;
+    // The first shake of a volley also moves this far forward (intake end) on its move right, and stays there
+    protected static final double SHAKE_FORWARD = 0.1;
+    // Volley 3 (earlyShake() autos): no ball counted after this many seconds of feeding = shake once, then the full
+    // feed time again. First ball came 0.06 to 1.92 s into volley 3 in the 5 logged runs to 2026-12-07
+    // (median 0.76). 2026-12-09: 2.2 -> 0.9
+    protected static final double EARLY_SHAKE_TIME = 0.9;
+    // Max seconds per jiggle move, cut short is fine: the move back starts from wherever it got to. 2026-12-09: 0.6 -> 0.4 -> 0.25
+    protected static final double JIGGLE_MOVE_TIMEOUT = 0.25;
     // Then feeds this long at most, the volley ends as soon as another ball is counted. 2026-12-08: 1.0 -> 1.4 -> 1.7
     protected static final double JIGGLE_WAIT_TIME = 1.7;
 
@@ -153,6 +159,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // 2026-12-07 GardenCycleRedRightPark (play 0.67 s after init) drove into the wall on its first path
     protected static final double START_POSE_TOLERANCE = 1.0;
     protected static final double START_HEADING_TOLERANCE_DEG = 2.0;
+    // The SDK Pinpoint driver keeps its last x / y when a read jumps more than 5000 mm (197 in) from it, and the
+    // driver lives on between op modes. 2026-12-10: teleop ended with the Pinpoint at y -82 in, the auto wrote 132 in
+    // (214 in away), every read was thrown out, y stayed -82 and the first path drove into the wall (twice, fixed
+    // only by a restart). So the start pose is written at most this far from the last read per axis, inches
+    protected static final double PINPOINT_MAX_WRITE_STEP = 150;
 
     // Wait this long before trusting follower.isBusy() after starting a path
     protected static final double MIN_PATH_TIME = 0.1;
@@ -170,6 +181,13 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double FLOWER_ROOM = 5;
     // Seconds standing still there while the flower comes down
     protected static final double FLOWER_LOWER_TIME = 0.4;
+    // Garden to volley 2: the flower lowers once y (the axis the HIVE tips along) gets this close to the wall ahead,
+    // so it is down with this much room between the robot and the wall
+    protected static final double FLOWER_WALL_CLEARANCE = 10;
+    // Speed toward that wall there, in/s. 7 runs 2026-12-04 to 12-07: 44-47 in the 0.4 s before the robot is 34 in out
+    protected static final double SHOOT2_WALL_SPEED = 46;
+    // About a loop before the servo gets the command
+    protected static final double FLOWER_COMMAND_LAG = 0.05;
     protected static final double TIPPED_TO_SHOOT2_TIMEOUT = 8.0;
     // Back at the first shoot pose, a CELL state older than this counts as not seen
     protected static final double HIVE_SEEN_MAX_AGE = 0.5;
@@ -229,6 +247,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private int jiggleMove;
     private double jiggleWaitStart;
     private Pose jiggleCenter;
+    // Forward move of the current shake, and whether this volley already moved forward
+    private double jiggleForward;
+    private boolean movedForward;
+    // Early shake this volley: started, and still moving
+    private boolean earlyShakeDone;
+    private boolean earlyShaking;
     // Limelight relocalize state for the current volley, reset on every state change
     private enum RelocalizeStage { LOOKING, REAIMING, DONE }
     private RelocalizeStage relocalizeStage = RelocalizeStage.LOOKING;
@@ -263,6 +287,19 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected Pose here;
     // Extra flower already picked up
     protected boolean extraDone = false;
+    // Seconds at the extra flower with the intake running, ExtraLoad waits longer
+    protected double getExtraPickupTime() { return EXTRA_PICKUP_TIME; }
+    // The extra flower end pose is set at the wall, so the intake drive can stall against it short of the end.
+    // Counts as there when this close, this slow, after the minimum time (instead of the 2 s timeout)
+    protected static final double WALL_STALL_DISTANCE = 2.0;
+    protected static final double WALL_STALL_SPEED = 2.0;
+    protected static final double WALL_STALL_MIN_TIME = 0.4;
+    private boolean stoppedAtWall(Pose end) {
+        Pose p = follower.pose();
+        return pathTimer.seconds() > WALL_STALL_MIN_TIME
+                && Math.hypot(p.x() - end.x(), p.y() - end.y()) < WALL_STALL_DISTANCE
+                && follower.velocity().linSpeed() < WALL_STALL_SPEED;
+    }
     // Volley 2 just ended and the feed keeps going into volley 3
     private boolean feedingThrough = false;
     // Balls shot while feeding through count for volley 3, so its counter isn't reset when it starts
@@ -319,6 +356,22 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         Pose pre = getPreShootPose2();
         double away = isRed() ? -FLOWER_ROOM : FLOWER_ROOM;
         return new Pose((shot.x() + pre.x()) / 2, shot.y() + away, pre.heading());
+    }
+
+    // Robot center distance from the volley 2 wall where the flower starts lowering, 44.6 in (Blue y 44.6, Red y 99.4)
+    protected double shoot2LowerWallDistance() {
+        double h = getPreShootPose2().heading();
+        // Front corner toward the wall at the pre-shoot 2 heading, 12.5 in
+        double reach = SimpleParkBase.ROBOT_FRONT * Math.abs(Math.sin(h))
+                + SimpleParkBase.ROBOT_WIDTH / 2 * Math.abs(Math.cos(h));
+        return SimpleParkBase.WALL_INSET + FLOWER_WALL_CLEARANCE + reach
+                + SHOOT2_WALL_SPEED * (FLOWER_LOWER_TIME + FLOWER_COMMAND_LAG);
+    }
+
+    // Robot center y from the wall pre-shoot pose 2 is next to (y = 0 Blue, y = 144 Red)
+    private double shoot2WallDistance() {
+        double y = follower.pose().y();
+        return isRed() ? 144 - y : y;
     }
 
     protected double getFirstShotRPM() { return FIRST_SHOT_RPM; }
@@ -801,6 +854,9 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 lastLoggedShots = 0;
             }
             jiggleStartTime = -1;
+            movedForward = false;
+            earlyShakeDone = false;
+            earlyShaking = false;
             Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s feeding at %.1f rpm at %.2fs, %d balls already%s%s",
                     pathState, mechanisms.getFlywheelRPM(), opModeTimer.seconds(), shotCounter.getShots(),
                     mechanisms.isFlywheelRamping() ? " (still ramping)" : "", shootCheckText()));
@@ -852,7 +908,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         line.append(" target=");
         appendFixed(line, target, 10);
         line.append(" shots=").append(shots);
-        if (jiggleStartTime >= 0) line.append(" jiggle");
+        if (earlyShaking) line.append(" early shake");
+        else if (jiggleStartTime >= 0) line.append(" jiggle");
         if (!feed) line.append(" paused");
         if (jiggleMoving) line.append(" transfer off");
         if (Double.isFinite(shootCheck.simGap)) {
@@ -866,6 +923,25 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         if (shots >= BALLS_PER_VOLLEY) {
             return endVolley("all " + shots + " balls counted");
         }
+        if (earlyShaking) {
+            // Right and back like the jiggle, transfer off, then the full feed time again
+            if (runJiggleMoves(t)) {
+                earlyShaking = false;
+                jiggleStartTime = -1;
+                fedTime = 0;
+                Log.i("ThreeCycleAutoBase", pathState + " early shake done with " + shots + " balls counted, feed time restarted");
+            }
+            return false;
+        }
+        // Once per volley, never again after the feed time restarts
+        if (earlyShake() && pathState == PathState.SHOOT_PRELOAD3 && !earlyShakeDone && shots == 0
+                && fedTime >= EARLY_SHAKE_TIME) {
+            earlyShakeDone = true;
+            earlyShaking = true;
+            startJiggle(t, shots);
+            Log.i("ThreeCycleAutoBase", String.format(Locale.US, "%s no ball after %.1fs, early shake", pathState, fedTime));
+            return false;
+        }
         // Only time spent feeding counts, not the check's pauses
         if (fedTime < feedTime) {
             return false;
@@ -876,11 +952,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
         if (jiggleStartTime < 0) {
             // Feed time is up and a ball may be stuck, shake it loose
-            jiggleStartTime = t;
-            jiggleShots = shots;
-            jiggleMove = 0;
-            jiggleCenter = follower.pose();
-            startJiggleMove(t);
+            startJiggle(t, shots);
             Log.i("ThreeCycleAutoBase", pathState + " jiggling with " + shots + " balls counted");
             return false;
         }
@@ -888,14 +960,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             return endVolley("ball counted while jiggling, " + shots + " total");
         }
         if (jiggleMove < 2) {
-            // Move 0 is left, move 1 back right to where it shot from, then the wait
-            if ((t - jiggleMoveTime > MIN_PATH_TIME && !follower.isBusy()) || t - jiggleMoveTime > JIGGLE_MOVE_TIMEOUT) {
-                jiggleMove++;
-                if (jiggleMove < 2) {
-                    startJiggleMove(t);
-                } else {
-                    jiggleWaitStart = t;
-                }
+            if (runJiggleMoves(t)) {
+                jiggleWaitStart = t;
             }
             return false;
         }
@@ -1039,14 +1105,43 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
     }
 
-    // Move 0 goes JIGGLE_DISTANCE to the robot's left, move 1 back to where it shot from
+    // Starts a shake from where the robot is, the first of the volley also moves SHAKE_FORWARD
+    private void startJiggle(double t, int shots) {
+        jiggleStartTime = t;
+        jiggleShots = shots;
+        jiggleMove = 0;
+        jiggleCenter = follower.pose();
+        jiggleForward = movedForward ? 0 : SHAKE_FORWARD;
+        movedForward = true;
+        startJiggleMove(t);
+    }
+
+    // Steps the two shake moves, true once both are done
+    private boolean runJiggleMoves(double t) {
+        if ((t - jiggleMoveTime > MIN_PATH_TIME && !follower.isBusy()) || t - jiggleMoveTime > JIGGLE_MOVE_TIMEOUT) {
+            jiggleMove++;
+            if (jiggleMove < 2) {
+                startJiggleMove(t);
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Volley 3 shakes early when no ball has gone by EARLY_SHAKE_TIME
+    protected boolean earlyShake() {
+        return false;
+    }
+
+    // Move 0 goes JIGGLE_DISTANCE to the robot's right and jiggleForward forward, move 1 back left (still forward)
     private void startJiggleMove(double t) {
-        double offset = jiggleMove == 0 ? -JIGGLE_DISTANCE : 0;
+        double offset = jiggleMove == 0 ? JIGGLE_DISTANCE : 0;
         double heading = jiggleCenter.heading();
-        // Robot right is the heading turned 90 deg clockwise
+        // Robot right is the heading turned 90 deg clockwise, forward (intake end) is the heading
         Pose target = new Pose(
-                jiggleCenter.x() + Math.sin(heading) * offset,
-                jiggleCenter.y() - Math.cos(heading) * offset,
+                jiggleCenter.x() + Math.sin(heading) * offset + Math.cos(heading) * jiggleForward,
+                jiggleCenter.y() - Math.cos(heading) * offset + Math.sin(heading) * jiggleForward,
                 heading);
         Pose p = follower.pose();
         follower.follow(line(new Pose(p.x(), p.y(), heading), target).constant(heading));
@@ -1129,7 +1224,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                     mechanisms.stopIntake();
                 }
                 primeFlywheel();
-                if (pathTimer.seconds() > 2.5) {
+                // As late as it can and still be down FLOWER_WALL_CLEARANCE from the wall
+                if (shoot2WallDistance() <= shoot2LowerWallDistance()) {
                     mechanisms.lowerFlower();
                 }
                 if (runPathTo(this::buildShoot2Path, getPreShootPose2(), INTAKE_TO_SHOOT2_TIMEOUT)) {
@@ -1269,14 +1365,15 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 empty = false;
                 runExtraIntake();
                 if (runPathTo(() -> lineTo(getExtraApproachPose(), getExtraIntakeEndPose()),
-                        getExtraIntakeEndPose(), EXTRA_INTAKE_TIMEOUT)) {
+                        getExtraIntakeEndPose(), EXTRA_INTAKE_TIMEOUT) || stoppedAtWall(getExtraIntakeEndPose())) {
+                    here = getExtraIntakeEndPose();
                     setPathState(PathState.EXTRA_PICKUP);
                 }
                 break;
 
             case EXTRA_PICKUP:
                 runExtraIntake();
-                if (pathTimer.seconds() >= EXTRA_PICKUP_TIME) {
+                if (pathTimer.seconds() >= getExtraPickupTime()) {
                     extraDone = true;
                     intakeTailStart = opModeTimer.seconds();
                     setPathState(afterExtraPickup());
@@ -1441,13 +1538,23 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             Log.w("ThreeCycleAutoBase", String.format(Locale.US,
                     "%s: Pinpoint at (%.1f, %.1f, %.1f deg), %.1f in / %.1f deg off the start pose, writing it again",
                     when, p.x(), p.y(), Math.toDegrees(p.heading()), off, Math.toDegrees(turn)));
-            follower.setPose(start);
+            // Far off: a step toward the start pose the driver accepts, the next check goes the rest of the way
+            double x = p.x() + clamp(start.x() - p.x(), PINPOINT_MAX_WRITE_STEP);
+            double y = p.y() + clamp(start.y() - p.y(), PINPOINT_MAX_WRITE_STEP);
+            follower.setPose(new Pose(x, y, start.heading()));
         }
+    }
+
+    private static double clamp(double v, double limit) {
+        return Math.max(-limit, Math.min(limit, v));
     }
 
     @Override
     public void start() {
-        checkStartPose("start");
+        // A few tries, a far-off Pinpoint (play pressed right after init) takes two steps
+        for (int i = 0; i < 3; i++) {
+            checkStartPose("start");
+        }
         Pose p = follower.pose();
         Log.i("ThreeCycleAutoBase", String.format(Locale.US, "start pose (%.1f, %.1f, %.1f deg), rewritten %d times",
                 p.x(), p.y(), Math.toDegrees(p.heading()), startPoseWrites));

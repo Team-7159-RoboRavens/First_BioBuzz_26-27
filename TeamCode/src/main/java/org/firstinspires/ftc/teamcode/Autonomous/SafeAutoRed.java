@@ -37,4 +37,10 @@ public class SafeAutoRed extends ThreeCycleRedRightPark {
         super.stop();
         follower.drivetrain.stop();
     }
+
+    // Volley 3 shakes once when no ball has gone by EARLY_SHAKE_TIME
+    @Override
+    protected boolean earlyShake() {
+        return true;
+    }
 }

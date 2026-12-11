@@ -15,8 +15,9 @@ public final class KalmanPositionFilter {
 
     // ---------------- Tuning ----------------
     // Limelight noise (1 sigma) for a multi tag solve at LIMELIGHT_REFERENCE_DISTANCE inches from the tags, sitting still.
-    // The Limelight pose moves a few inches while still, so this is set wider than its usual 2 in
-    public static double LIMELIGHT_POSITION_SIGMA = 3.0;
+    // Solved with the odometry heading, teleop logs 12-04 to 12-07 show ~0.4 in frame to frame plus ~0.5-1 in that
+    // stays the same at one spot. Was 3.0 (from the tag heading solve)
+    public static double LIMELIGHT_POSITION_SIGMA = 1.5;
     public static double LIMELIGHT_HEADING_SIGMA_DEG = 4.0;
     public static double LIMELIGHT_REFERENCE_DISTANCE = 48;
     // Noise grows with distance to the tags, between these multiples of the reference
@@ -67,6 +68,8 @@ public final class KalmanPositionFilter {
     // What the last update did with its Limelight pose, for logging
     public static final int LIMELIGHT_NONE = 0, LIMELIGHT_USED = 1, LIMELIGHT_REJECTED = 2, LIMELIGHT_RESET = 3;
     private int lastLimelightResult = LIMELIGHT_NONE;
+    // Limelight pose minus the estimate when the image was taken, for the last pose used or rejected (in, in, rad)
+    private double lastResidualX, lastResidualY, lastResidualHeading;
     // Noise of the Limelight pose being used, {x, y, heading} variances
     private final double[] measurementVariance = {9, 9, 0.005};
 
@@ -263,6 +266,11 @@ public final class KalmanPositionFilter {
         return lastLimelightResult;
     }
 
+    // Residual of the last pose used or rejected (only meaningful when getLastLimelightResult() is _USED or _REJECTED)
+    public double getLastResidualX() { return lastResidualX; }
+    public double getLastResidualY() { return lastResidualY; }
+    public double getLastResidualHeading() { return lastResidualHeading; }
+
     private void clearRejected() {
         rejectedPosesInARow = 0;
         rejectedSumX = 0;
@@ -364,6 +372,9 @@ public final class KalmanPositionFilter {
         residual[0] = measuredX - pastX;
         residual[1] = measuredY - pastY;
         residual[2] = normalizeRadians(measuredHeading - pastHeading);
+        lastResidualX = residual[0];
+        lastResidualY = residual[1];
+        lastResidualHeading = residual[2];
 
         System.arraycopy(covariance, 0, innovationCovariance, 0, 9);
         for (int i = 0; i < 3; i++) {
@@ -424,7 +435,10 @@ public final class KalmanPositionFilter {
     private void resetTo(double measuredX, double measuredY, double measuredHeading, double latencySeconds) {
         poseAt(elapsedSeconds - latencySeconds);
         applyCorrection(pastX, pastY, measuredX - pastX, measuredY - pastY, normalizeRadians(measuredHeading - pastHeading));
-        setCovariance(measurementVariance[0], measurementVariance[2]);
+        // A pose whose heading is just odometry's comes with a huge heading variance (1e6); taking that over made every
+        // inch driven add ~1e6 in^2 (2026-12-05 23:47: pos_sigma 12,400 in). Keep the current heading trust then
+        boolean noHeadingInfo = measurementVariance[2] > 1.0;  // over ~57 deg sigma
+        setCovariance(measurementVariance[0], noHeadingInfo ? covariance[8] : measurementVariance[2]);
         hasFieldPose = true;
         clearRejected();
     }

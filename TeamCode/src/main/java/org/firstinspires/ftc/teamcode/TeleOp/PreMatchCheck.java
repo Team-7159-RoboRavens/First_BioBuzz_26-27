@@ -5,7 +5,7 @@ import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
-import com.qualcomm.robotcore.hardware.IMU;
+import org.firstinspires.ftc.teamcode.Localization.HubTilt;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
@@ -61,7 +61,7 @@ public class PreMatchCheck extends LinearOpMode {
         robot = new Robot(hardwareMap, 10);
         hubs = robot.hubs;
         GoBildaPinpointDriver pinpoint = hardwareMap.tryGet(GoBildaPinpointDriver.class, "pinpoint");
-        IMU imu = hardwareMap.tryGet(IMU.class, "imu");
+        HubTilt hubTilt = new HubTilt(hardwareMap);
         DcMotorEx intake = hardwareMap.tryGet(DcMotorEx.class, "intakeMotor");
         Limelight limelight = null;
         String limelightError = "";
@@ -98,7 +98,10 @@ public class PreMatchCheck extends LinearOpMode {
         }
 
         // Control Hub IMU (tilt check only)
-        add(imu != null ? 0 : 1, "Hub IMU", imu != null ? "found" : "not found, teleop skips its tilt check");
+        double tilt = hubTilt.readTiltDeg();
+        add(hubTilt.isFound() && Double.isFinite(tilt) ? 0 : 1, "Hub IMU", hubTilt.isFound()
+                ? hubTilt.description + (Double.isFinite(tilt) ? ", reads OK" : ", READ FAILED")
+                : "not in the robot config, teleop skips its tilt check (add the hub's IMU as \"imu\" on I2C bus 0)");
 
         // Limelight: answers, and tag frames for up to 1 s
         if (limelight == null) {

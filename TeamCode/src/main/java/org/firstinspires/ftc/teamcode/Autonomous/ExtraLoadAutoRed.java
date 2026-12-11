@@ -14,4 +14,16 @@ public class ExtraLoadAutoRed extends ThreeCycleRedBase {
     protected PathState afterThirdVolley() {
         return PathState.EXTRA_APPROACH;
     }
+
+    // Volley 3 shakes once when no ball has gone by EARLY_SHAKE_TIME
+    @Override
+    protected boolean earlyShake() {
+        return true;
+    }
+
+    // Stays at the extra flower 1.5 s longer than the other autos (2026-12-10)
+    @Override
+    protected double getExtraPickupTime() {
+        return EXTRA_PICKUP_TIME + 1.5;
+    }
 }

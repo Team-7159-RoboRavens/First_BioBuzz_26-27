@@ -54,8 +54,9 @@ public class AutoMechanisms {
 
     public Servo flowerServo;
 
-    // Battery is read twice a second for the flywheel voltage compensation, each read is a hub command
-    private static final double VOLTAGE_READ_SECONDS = 0.5;
+    // Battery is read every VOLTAGE_READ_SECONDS for the flywheel voltage compensation, each read is a hub command
+    // 2026-12-09: 0.1 checked in a PC sim, no gain (see TeleOpWorkingBot.VOLTAGE_READ_SECONDS)
+    public static double VOLTAGE_READ_SECONDS = 0.5;
     private final VoltageSensor voltageSensor;
     private final ElapsedTime voltageTimer = new ElapsedTime();
 
