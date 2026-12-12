@@ -23,6 +23,8 @@ import static com.pedropathing.api.Paths.line;
 
 import android.util.Log;
 
+import org.firstinspires.ftc.teamcode.IntakeJamGuard;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -65,6 +67,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         BACK_TO_PICKUP,
         // Back at the first shoot pose but its CELL tipped: around the HIVE to pre-shoot pose 2 for volley 2
         TIPPED_TO_SHOOT2,
+        // ExtraLoadWall only: to the park wall in line with the park pose, back to pre-shoot pose 2, shoot if the CELL is seen
+        WALL_APPROACH,
+        WALL_INTAKE,
+        WALL_PICKUP,
+        WALL_TO_SHOOT2,
+        SHOOT_WALL,
 
         MOVE
     }
@@ -192,6 +200,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Back at the first shoot pose, a CELL state older than this counts as not seen
     protected static final double HIVE_SEEN_MAX_AGE = 0.5;
     protected static final double EXTRA_APPROACH_TIMEOUT = 5.0;
+    protected static final double WALL_APPROACH_TIMEOUT = 5.0;
+    protected static final double WALL_INTAKE_TIMEOUT = 2.0;
+    protected static final double WALL_TO_SHOOT2_TIMEOUT = 6.0;
+    // Back at pre-shoot pose 2 from the wall: looks this long for our CELL up, parks without shooting if not seen
+    protected static final double WALL_HIVE_LOOK_TIME = 0.6;
     protected static final double EXTRA_INTAKE_TIMEOUT = 2.0;
     // Extra flower approach pose is this far straight behind the intake end pose, so the robot finishes turning
     // away from the wall and then drives forward into the flower
@@ -199,6 +212,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     // Skip to park after this many seconds
     protected static final double PARK_DEADLINE = 27.3;
+    // Sent to park by the deadline while at a flower: the intake keeps going this long into the park drive with the
+    // flower down, then the flower goes up and the transfer preloads for TRANSFER_TAIL_TIME (2026-12-11 driver: the
+    // late Blue runs left the extra flower after 0.25 s and the intake stopped)
+    protected static final double PARK_INTAKE_TIME = 1.0;
+    // Auto time that intake started, -1 when not
+    private double parkIntakeStart = -1;
 
     // Seconds to sit at the flower with the intake running, raise if balls are left behind
     protected static final double INTAKE1_TIME = 0.5;
@@ -434,6 +453,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
     protected double getParkDeadline() { return PARK_DEADLINE; }
 
+    // ExtraLoadWall: intake end pose at the park wall, null = never goes there
+    protected Pose getWallPose() { return null; }
+    protected Pose getWallApproachPose() { return behind(getWallPose(), EXTRA_APPROACH_DISTANCE); }
+
     // Shoot pose 2 to the extra flower curves through this when set, null = straight line
     protected Pose getExtraApproachControl() { return null; }
     // Seconds into the drive to the extra flower before the flower lowers, infinite = at the approach pose
@@ -542,6 +565,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected Path buildParkPath() {
         if (samePlace(here, getExtraIntakeEndPose()) || samePlace(here, getExtraApproachPose())) {
             return curveTo(here, getExtraParkControl(), getParkPose());
+        }
+        // Wall pose is in line with the park pose
+        Pose wall = getWallPose();
+        if (wall != null && (samePlace(here, wall) || samePlace(here, getWallApproachPose()))) {
+            return lineTo(here, getParkPose());
         }
         // A straight line from here ran into the HIVE
         if (samePlace(here, getShootPose1()) || samePlace(here, getShootPose1_0())) {
@@ -661,6 +689,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             case SHOOT_RETURN:
                 return getFirstShotRPM();
             case SHOOT_PRELOAD2:
+            case SHOOT_WALL:
                 return getShot2RPM();
             default:
                 return getShot3RPM();
@@ -1161,6 +1190,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 && pathState != PathState.DONE) {
             Log.w("ThreeCycleAutoBase", "past park deadline, going to park");
             mechanisms.intakeKeepFlywheel();
+            // Cut off at a flower: keep intaking on the way out, flower down, then preload (PARK_INTAKE_TIME)
+            parkIntakeStart = isAtFlower(pathState) ? opModeTimer.seconds() : -1;
+            if (parkIntakeStart >= 0) {
+                intakeTailStart = -1;
+                flowerRaisePending = false;
+            }
             setPathState(PathState.SHOOT_POS2_PARK_POS);
         }
 
@@ -1380,14 +1415,71 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 }
                 break;
 
-            case SHOOT_POS2_PARK_POS:
-                // After the extra flower pickup too: only once the drive away has started
-                if (pathTimer.seconds() > FLOWER_RAISE_DELAY) {
-                    mechanisms.raiseFlower();
+            case WALL_APPROACH:
+                primeFlywheel();
+                travelEmpty(getWallPose());
+                if (runPathTo(() -> lineTo(here, getWallApproachPose()), getWallApproachPose(), WALL_APPROACH_TIMEOUT)) {
+                    setPathState(PathState.WALL_INTAKE);
                 }
+                break;
+
+            case WALL_INTAKE:
+                // Intake first into the wall, a stall there counts as there
+                empty = false;
+                mechanisms.intakeKeepFlywheel();
+                primeFlywheel();
+                if (runPathTo(() -> lineTo(getWallApproachPose(), getWallPose()), getWallPose(), WALL_INTAKE_TIMEOUT)
+                        || stoppedAtWall(getWallPose())) {
+                    here = getWallPose();
+                    setPathState(PathState.WALL_PICKUP);
+                }
+                break;
+
+            case WALL_PICKUP:
+                mechanisms.intakeKeepFlywheel();
+                primeFlywheel();
+                if (pathTimer.seconds() >= EXTRA_PICKUP_TIME) {
+                    intakeTailStart = opModeTimer.seconds();
+                    setPathState(PathState.WALL_TO_SHOOT2);
+                }
+                break;
+
+            case WALL_TO_SHOOT2:
+                primeFlywheel();
+                if (runPathTo(() -> lineTo(here, getPreShootPose2()), getPreShootPose2(), WALL_TO_SHOOT2_TIMEOUT)) {
+                    setPathState(PathState.SHOOT_WALL);
+                }
+                break;
+
+            case SHOOT_WALL:
+                // Shoots only once our CELL here is read up after getting here, otherwise parks
+                if (feedStartTime < 0) {
+                    double y = follower.pose().y();
+                    boolean seenUp = hive != null && hive.isUp(y) && hive.secondsSinceSeen(y) < pathTimer.seconds();
+                    if (!seenUp) {
+                        primeFlywheel();
+                        if (pathTimer.seconds() >= WALL_HIVE_LOOK_TIME) {
+                            Log.i("ThreeCycleAutoBase", "CELL not seen up after the wall, parking without shooting");
+                            setPathState(PathState.SHOOT_POS2_PARK_POS);
+                        }
+                        break;
+                    }
+                }
+                if (runShoot(FEED_TIME_2)) {
+                    setPathState(PathState.SHOOT_POS2_PARK_POS);
+                }
+                break;
+
+            case SHOOT_POS2_PARK_POS:
                 parkFlywheel();
-                if (empty) {
-                    mechanisms.intakeAndShoot();
+                if (!runParkIntake()) {
+                    // After the extra flower pickup too: only once the drive away has started
+                    if (pathTimer.seconds() > FLOWER_RAISE_DELAY) {
+                        mechanisms.raiseFlower();
+                    }
+                    if (empty) {
+                        mechanisms.intakeAndShoot();
+                    }
                 }
                 if (runPathTo(this::buildParkPath, getParkPose(), SHOOT2_TO_PARK_TIMEOUT)) {
                     setPathState(PathState.DONE);
@@ -1396,8 +1488,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
 
             case DONE:
                 // Flywheel stays on until the auto ends
-                mechanisms.resetFeeder();
-                mechanisms.stopIntake();
+                if (!runParkIntake()) {
+                    mechanisms.resetFeeder();
+                    mechanisms.stopIntake();
+                }
                 parkFlywheel();
                 if (!follower.isBusy()) {
                     follower.stop();
@@ -1407,6 +1501,44 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             default:
                 handleExtraState();
                 break;
+        }
+    }
+
+    // Sent to park from a flower by the deadline: intake PARK_INTAKE_TIME with the flower down, then the flower up and
+    // a TRANSFER_TAIL_TIME preload so teleop's first ball is ready. False once done (or never started)
+    private boolean runParkIntake() {
+        if (parkIntakeStart < 0) {
+            return false;
+        }
+        double t = opModeTimer.seconds() - parkIntakeStart;
+        if (t < PARK_INTAKE_TIME) {
+            mechanisms.lowerFlower();
+            mechanisms.intakeKeepFlywheel();
+        } else if (t < PARK_INTAKE_TIME + TRANSFER_TAIL_TIME) {
+            mechanisms.raiseFlower();
+            mechanisms.intakeAndShoot();
+        } else {
+            mechanisms.raiseFlower();
+            mechanisms.resetFeeder();
+            mechanisms.stopIntake();
+            parkIntakeStart = -1;
+        }
+        return true;
+    }
+
+    // States where the robot is at a flower picking it up (or driving into it), for the deadline park
+    private static boolean isAtFlower(PathState state) {
+        switch (state) {
+            case SHOOT_POS1_1_INTAKE_POS:
+            case INTAKE1:
+            case PRE_SHOOT_POS2_SHOOT_POS2:
+            case INTAKE2:
+            case BACK_TO_PICKUP:
+            case EXTRA_INTAKE:
+            case EXTRA_PICKUP:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -1426,6 +1558,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             case SHOOT_PRELOAD2:
             case SHOOT_PRELOAD3:
             case SHOOT_RETURN:
+            case SHOOT_WALL:
             case WAIT_FOR_TIP:
                 return true;
             default:
@@ -1565,6 +1698,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         pathReports.clear();
         here = getStartPose();
         extraDone = false;
+        parkIntakeStart = -1;
         feedingThrough = false;
         intakeTailStart = -1;
         empty = false;
@@ -1584,6 +1718,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
             hive.update();
         }
         statePathUpdate();
+        IntakeJamGuard jamGuard = mechanisms.intakeJamGuard;
+        driveLog.setMechanisms(mechanisms.getIntakeSent(), jamGuard.getCurrent(),
+                jamGuard.isReversing() ? 1 : jamGuard.gaveUp() ? 2 : 0, mechanisms.isFeederOn(),
+                mechanisms.getFlowerPosition());
         driveLog.record(opModeTimer.seconds(), pathState.toString(), pathTimer.seconds(), follower);
         // Here, not in statePathUpdate, so autos that replace a state (SafeAuto's park transfer) still raise it
         if (flowerRaisePending && pathTimer.seconds() >= FLOWER_RAISE_DELAY) {

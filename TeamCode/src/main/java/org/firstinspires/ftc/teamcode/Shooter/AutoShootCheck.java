@@ -22,7 +22,10 @@ public class AutoShootCheck {
     // Most RPM the predicted release RPM may differ from the RPM measured now.
     // 2026-12-08: 5 -> 18. Teleop logs 12-04 to 12-07, 6-40 RPM under target: the flywheel gained median 14 RPM in
     // 0.15 s (p90 22). The release RPM guess was 8 RPM low on average with 5 (rms 11.0) and is unbiased with 18 (rms 6.8)
-    public static double MAX_RELEASE_RPM_CHANGE = 18;
+    // 2026-12-11: now per second of lead (120 x 0.15 s = the old 18), teleop's 0.3 s lead gets 36. With 18 the guess
+    // after a 20-35 RPM dip was ~11 RPM under what the flywheel really had 0.3 s later (12-11 logs, unbiased with 36),
+    // so the transfer stopped on ~25% of the loops right after each ball
+    public static double MAX_RELEASE_RPM_RATE = 120;
     // Without the simulation (turned off, or no model this loop): aimed within this many degrees and the flywheel
     // within this many RPM of its target
     public static double AIM_TOLERANCE_DEG = 2;
@@ -69,7 +72,7 @@ public class AutoShootCheck {
             double tau = RPM_RECOVERY_TIME;
             releaseRPM = tau > 0
                     ? targetRPM + (rpm - targetRPM) * Math.exp(-delay / tau) : rpm;
-            double maxChange = Math.max(0, MAX_RELEASE_RPM_CHANGE);
+            double maxChange = Math.max(0, MAX_RELEASE_RPM_RATE * delay);
             releaseRPM = Math.max(rpm - maxChange, Math.min(rpm + maxChange, releaseRPM));
             // The flywheel follows the target with the moving cut taken off, the model's ball needs it back
             simGap = ShotCalculator.checkClearance(x, y, heading, vx, vy, ax, ay, omega, red,

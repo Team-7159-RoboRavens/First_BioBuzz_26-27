@@ -130,12 +130,18 @@ public class Limelight {
         return limelight.getConnectionInfo();
     }
 
+    // Added to the Limelight's own latency, seconds. 2026-12-11 teleop logs, 3923 Limelight rows at 15+ in/s within
+    // 60 in: its pose sat a median 13.6 ms of travel behind the filter's estimate at the reported image time (~0.4 in
+    // at 30 in/s, pulling the estimate back while driving). Check ll_err along the travel direction goes to ~0
+    public static double EXTRA_LATENCY_SECONDS = 0.014;
+
     // Seconds from when the frame was taken until now
     public double getLatencySeconds() {
         if (latestResult == null) {
             return 0;
         }
-        return (latestResult.getCaptureLatency() + latestResult.getTargetingLatency() + latestResult.getStaleness()) / 1000.0;
+        return (latestResult.getCaptureLatency() + latestResult.getTargetingLatency() + latestResult.getStaleness()) / 1000.0
+                + EXTRA_LATENCY_SECONDS;
     }
 
     // Switches to the color-blob detection pipeline.

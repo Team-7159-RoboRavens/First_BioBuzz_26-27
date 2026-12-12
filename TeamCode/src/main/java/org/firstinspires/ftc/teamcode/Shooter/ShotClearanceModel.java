@@ -95,6 +95,25 @@ public class ShotClearanceModel {
     // 44-76 in). Was 0.6 for far shots landing low; that is fixed in BALL_SPEED_PER_RPM now, so back to the middle.
     // Raise it if shots still land short more often than long
     public static double RPM_WINDOW_POINT = 0.5;
+    // Steep angles: past STEEP_ANGLE_DEG off straight in front of the CELL the heading is searched for the most room
+    // between the simulated ball and the closer of its two sides (left side + left roof edge vs right side + right roof
+    // edge, closest pass over its whole way through the rim) at the center aim's RPM, then the RPM window is found again
+    // at that heading. 2026-12-11 (driver): at steep angles the center aim went a little too close to the near edge. The
+    // center aim puts the ball's flat path through u = 0 halfway through the rim, but the ball is still coming down
+    // there, so it is higher at the front of the rim where the peaked roof makes the opening narrower: offline at 55 in
+    // the near side had 0.5-1.6 in and the far side 3.3-3.6 in.
+    // Search: 1 deg each way picks the direction, then STEEP_MAX_STEPS golden section steps up to STEEP_SEARCH_DEG that
+    // way (about 12 + the RPM window's ~4 extra simulated shots, steep shots only). Kept only if the closest edge of any
+    // kind ends up no closer than with the center aim. Offline (standing): closest edge 55 in / 65 deg 0.82 -> 1.45 in,
+    // 70 in / 70 deg 0.48 -> 1.33, 42 in / 60 deg 0.50 -> 1.11, never worse; the aim moves 1-5 in toward the far side
+    // and the RPM up to ~3.5. Blended in over STEEP_BLEND_DEG past STEEP_ANGLE_DEG so the aim doesn't jump there.
+    // STEEP_ROUNDS > 1 repeats it at the new RPM: offline that drifted past the balance and was worse, keep 1.
+    // A huge STEEP_ANGLE_DEG = the plain center aim. Changes the RPM table: run tools/gen_model_table.ps1 after
+    public static double STEEP_ANGLE_DEG = 40;
+    public static double STEEP_BLEND_DEG = 5;
+    public static double STEEP_SEARCH_DEG = 5;
+    public static int STEEP_MAX_STEPS = 7;
+    public static int STEEP_ROUNDS = 1;
 
     public static class Result {
         public boolean valid;
@@ -485,8 +504,121 @@ public class ShotClearanceModel {
         if (Math.abs(again - yaw) > Math.toRadians(YAW_TOLERANCE_DEG)) {
             rpmWindow(hfRpm, again, 1);
         }
+        double share = STEEP_BLEND_DEG > 0 ? (offAngleDeg() - STEEP_ANGLE_DEG) / STEEP_BLEND_DEG
+                : offAngleDeg() > STEEP_ANGLE_DEG ? 1 : 0;
+        share = Math.max(0, Math.min(1, share));
+        if (share > 0) {
+            double startYaw = hfYaw, startRpm = hfRpm;
+            double startGap = hard(startRpm, startYaw);
+            // The RPM window moves with the heading and the side gaps move with the RPM, so it is done again at the new
+            // RPM (STEEP_ROUNDS)
+            for (int round = 0; round < STEEP_ROUNDS; round++) {
+                double balanced = balanceSides(hfRpm, hfYaw);
+                if (Double.isNaN(balanced)) {
+                    break;
+                }
+                double steepYaw = startYaw + share * (balanced - startYaw);
+                if (hard(hfRpm, steepYaw) <= 0 || !rpmWindow(hfRpm, steepYaw, 1)) {
+                    break;
+                }
+            }
+            // Only if the closest edge ends up no closer than with the center aim
+            if (!(hard(hfRpm, hfYaw) >= startGap)) {
+                hfRpm = startRpm;
+                hfYaw = startYaw;
+            }
+        }
         return true;
     }
+
+    // Degrees the shooter is off straight in front of the CELL (mirrored frame, flat)
+    private static double offAngleDeg() {
+        double lip = 1e9, peak = -1e9;
+        for (double v : OPENING_V) {
+            lip = Math.min(lip, v);
+            peak = Math.max(peak, v);
+        }
+        double rimY = (RIM_FRONT + RIM_BACK) / 2 * tiltCos - (lip + peak) / 2 * tiltSin;
+        return Math.toDegrees(Math.atan2(Math.abs(HIVE_X - px), Math.abs(rimY - py)));
+    }
+
+    // Heading (mirrored frame) near yaw with the most room to the closer side (left or right edges), at this RPM: a
+    // shot 1 deg each way picks the direction, then a golden section search up to STEEP_SEARCH_DEG that way (or within
+    // 1 deg if neither side is better). A miss counts as no room. NaN if the start itself misses
+    private static double balanceSides(double rpm, double yaw) {
+        double f0 = sideRoom(rpm, yaw);
+        if (f0 < -1e8) {
+            return Double.NaN;
+        }
+        double step = Math.toRadians(1);
+        double fp = sideRoom(rpm, yaw + step);
+        double fm = sideRoom(rpm, yaw - step);
+        double a, b;
+        if (Math.max(fp, fm) <= f0) {
+            a = yaw - step;
+            b = yaw + step;
+        } else {
+            double dir = fp >= fm ? 1 : -1;
+            a = yaw;
+            b = yaw + dir * Math.toRadians(STEEP_SEARCH_DEG);
+        }
+        double best = yaw, bestRoom = f0;
+        if (fp > bestRoom) { best = yaw + step; bestRoom = fp; }
+        if (fm > bestRoom) { best = yaw - step; bestRoom = fm; }
+        final double g = (Math.sqrt(5) - 1) / 2;
+        double c = b - g * (b - a), d = a + g * (b - a);
+        double fc = sideRoom(rpm, c), fd = sideRoom(rpm, d);
+        for (int i = 0; i < STEEP_MAX_STEPS; i++) {
+            if (fc > bestRoom) { best = c; bestRoom = fc; }
+            if (fd > bestRoom) { best = d; bestRoom = fd; }
+            if (fc >= fd) {
+                b = d; d = c; fd = fc;
+                c = b - g * (b - a);
+                fc = sideRoom(rpm, c);
+            } else {
+                a = c; c = d; fc = fd;
+                d = a + g * (b - a);
+                fd = sideRoom(rpm, d);
+            }
+        }
+        if (fc > bestRoom) { best = c; bestRoom = fc; }
+        if (fd > bestRoom) { best = d; }
+        return best;
+    }
+
+    // Room to the closer of the left and right edges for one shot, inches, -1e9 if it misses
+    private static double sideRoom(double rpm, double yaw) {
+        double diff = sideDifference(rpm, yaw);
+        if (Double.isNaN(diff)) {
+            return -1e9;
+        }
+        return Math.min(lastLeft, lastRight);
+    }
+
+    // Closest pass to the left edges minus to the right edges for one shot, inches. Left / right = edges with both
+    // corners at u <= 0 / u >= 0 (sides and roof halves), not the bottom lip. NaN if the shot misses
+    private static double sideDifference(double rpm, double yaw) {
+        if (hard(rpm, yaw) <= 0) {
+            return Double.NaN;
+        }
+        int n = Math.min(OPENING_U.length, OPENING_V.length);
+        double left = 1e9, right = 1e9;
+        for (int i = 0; i < n; i++) {
+            if (isBottomEdge(i)) {
+                continue;
+            }
+            double a = OPENING_U[i], b = OPENING_U[(i + 1) % n];
+            if (a <= 1e-9 && b <= 1e-9 && Math.min(a, b) < -1e-9) {
+                left = Math.min(left, edgeGap[i]);
+            } else if (a >= -1e-9 && b >= -1e-9 && Math.max(a, b) > 1e-9) {
+                right = Math.min(right, edgeGap[i]);
+            }
+        }
+        lastLeft = left;
+        lastRight = right;
+        return left < 1e8 && right < 1e8 ? left - right : Double.NaN;
+    }
+    private static double lastLeft, lastRight;
 
     // Heading (mirrored frame) that sends the ball's flat path through the HIVE's center (u = 0) halfway through the
     // rim, where the peaked top is highest. Drag and lift don't turn the flat path, so it is a straight line along the

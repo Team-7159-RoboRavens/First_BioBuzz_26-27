@@ -199,6 +199,11 @@ public class AutoMechanisms {
         return flywheel;
     }
 
+    // For the drive log
+    public double getIntakeSent() { return intakeSent; }
+    public boolean isFeederOn() { return feederOn; }
+    public double getFlowerPosition() { return flowerPosition; }
+
     public void lowerFlower(){
         setFlower(0.90);
     }

@@ -61,6 +61,35 @@ public class  WorkingBotButtonMap extends PinpointBM {
     // turned it slowly, 0.096 turned it
     public static double ROTATE_MIN_POWER = 0.09;
     public static double ROTATE_TOLERANCE_DEG = 1;
+    // Aiming at the HIVE the tolerance is also at most this many inches sideways at the shot distance (atan), so far
+    // shots get a tighter one: 0.6 deg at 57 in, 0.5 at 70. 2026-12-11: it sat ~0.7 deg off inside the 1 deg, and past
+    // 58 in each degree costs ~1 in of gap, so 13-33% of aimed standing far loops failed the shot check (none at 0 deg
+    // off). 1000 = only ROTATE_TOLERANCE_DEG
+    public static double ROTATE_TOLERANCE_INCHES = 0.6;
+
+    // ---------------- Tuning: aim turn profile (AIM_PROFILE) ----------------
+    // True = the turn follows a speed profile: it asks for the turn rate it can still stop from (sqrt(2 decel err)),
+    // or AIM_RATE_PER_DEG x err close in, plus the aim's own rate, and sets the power from the measured
+    // power-to-turn-rate (feedforward) plus a little for the rate error. False = the old ROTATE_KP / KD / KF.
+    // 2026-12-11 teleop logs: after RT the aim swung past by 10-20 deg (-41 -> +17 -> -18) and took 0.41 s median /
+    // 0.92 s p90 to get within 4 deg; while strafing it trailed the aim by a median 10 deg (KF 0.15 is half of what
+    // the robot needs)
+    public static boolean AIM_PROFILE = true;
+    // Turn deceleration it plans to stop with, deg/s^2. Measured ~800 speeding up at full power, more braking; kept lower
+    // for the reading lag. Lower it if it still swings past after big turns
+    public static double AIM_DECEL_DPS2 = 600;
+    // Close in: deg/s asked per degree off (1 / time constant, 10 = 0.1 s). Lower if it wobbles at the end
+    public static double AIM_RATE_PER_DEG = 10;
+    public static double AIM_MAX_RATE_DPS = 360;
+    // Power to start turning (static friction) and per rad/s of turn, at 12.5 V (scaled with the battery like
+    // ROTATE_MIN_POWER). Fit 2026-12-11: ~190-210 deg/s per unit power above ~0.07
+    public static double TURN_KS = 0.07;
+    public static double TURN_KV = 0.27;
+    // Power per rad/s the robot turns slower than asked
+    public static double TURN_RATE_KP = 0.15;
+    // While aiming, the drive power is cut so the turn always gets its power (instead of everything scaled down
+    // together, which halved the turn at full strafe power). False = the old scaling
+    public static boolean AIM_TURN_PRIORITY = true;
 
     // ---------------- Tuning: transfer and intake ----------------
     // Transfer power for g2's right bumper, a (backwards) and auto shoot feeding
@@ -89,7 +118,7 @@ public class  WorkingBotButtonMap extends PinpointBM {
     // sooner than this (teleop logs 12-04 to 12-07: 10% of a volley's first balls left within 0.28 s of the transfer
     // starting, later balls p10 0.40 s, median 0.50). With 0.15 it waited out every shot's RPM dip although the
     // flywheel is back in about 0.24 s, before the next ball gets there. The release RPM is still held within
-    // AutoShootCheck.MAX_RELEASE_RPM_CHANGE of the RPM now. Lower it if balls after the first go short
+    // AutoShootCheck.MAX_RELEASE_RPM_RATE x this of the RPM now. Lower it if balls after the first go short
     public static double FEED_LEAD_TIME = 0.3;
     // FEED_LEAD_TIME only within this many seconds of the last counted shot (the rest of a volley). A volley's first
     // ball may already sit high and leave in 0.28 s, so it uses RELEASE_DELAY
@@ -102,6 +131,11 @@ public class  WorkingBotButtonMap extends PinpointBM {
     // 180 / 1000 turns it off
     public static double FEED_MAX_AIM_ERROR_DEG = 4;
     public static double FEED_MAX_TURN_RATE_DPS = 45;
+    // Once a ball is counted, auto shoot keeps the transfer going this long whatever the shot check says (still aiming,
+    // a shot from here, g2 not holding). The next ball can't leave that soon (12-11 logs: balls in a running feed came
+    // 0.46 s apart at p5, 0.56 median), and the check then decides for that ball as before. Stopping and restarting in
+    // the dip cost ~0.36 s a time. 0 = off
+    public static double FEED_BRIDGE_SECONDS = 0.25;
     public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
@@ -112,7 +146,8 @@ public class  WorkingBotButtonMap extends PinpointBM {
     public static double STRAFE_LEFT = 32;
     public static double STRAFE_RIGHT = 32;
     // Power along the line while strafing. Faster makes the moving shot math matter more
-    public static double STRAFE_POWER = 0.8;
+    // 2026-12-11: 0.8 -> 1.0 (driver). The turn keeps priority while aiming (AIM_TURN_PRIORITY)
+    public static double STRAFE_POWER = 1.0;
     // Getting onto the line: power per inch away, the most power used, and how close counts as on the line
     public static double APPROACH_KP = 0.08;
     public static double APPROACH_MAX_POWER = 1.0;
@@ -601,12 +636,14 @@ public class  WorkingBotButtonMap extends PinpointBM {
         double rotate = driverRotate;
         if (flowerTurning) {
             double flowerError = Math.IEEEremainder(flowerTargetHeading - position.headingRadians, 2 * Math.PI);
-            rotate = getAimRotationPower(flowerError, 0);
-            if (rotate == 0) {
+            rotate = getAimRotationPower(flowerError, 0, Math.toRadians(ROTATE_TOLERANCE_DEG));
+            if (Math.abs(flowerError) < Math.toRadians(ROTATE_TOLERANCE_DEG)) {
                 flowerTurning = false;
             }
         } else if (!driverRotating && aiming && shotValid) {
-            rotate = getAimRotationPower(headingError, shot.headingRate);
+            double tolerance = Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
+                    Math.atan2(ROTATE_TOLERANCE_INCHES, Math.max(1, shot.distance)));
+            rotate = getAimRotationPower(headingError, shot.headingRate, tolerance);
         } else if (!driverRotating && !aiming && g1.right_bumper) {
             rotate = getTravelTurnPower(forward, right, driveHeading);
         }
@@ -669,14 +706,30 @@ public class  WorkingBotButtonMap extends PinpointBM {
             setStrafeFieldPower(position);
             useFieldPower = true;
         }
+        double robotForward, robotRight;
         if (useFieldPower) {
             double cos = Math.cos(position.headingRadians);
             double sin = Math.sin(position.headingRadians);
-            double robotForward = fieldPowerX * cos + fieldPowerY * sin;
-            double robotRight = fieldPowerX * sin - fieldPowerY * cos;
-            return Mechanumdrive.setMotorPowers(robotForward, robotRight, rotate, drivePowers);
+            robotForward = fieldPowerX * cos + fieldPowerY * sin;
+            robotRight = fieldPowerX * sin - fieldPowerY * cos;
+        } else {
+            // Same rotation as Mechanumdrive.fieldOrientedDrive at angle PI / 2 + driveHeading
+            double angle = Math.PI / 2 + driveHeading;
+            double sin = Math.sin(angle), cos = Math.cos(angle);
+            robotForward = sin * forward + cos * right;
+            robotRight = sin * right - cos * forward;
         }
-        return Mechanumdrive.fieldOrientedDrive(forward, right, rotate, Math.PI / 2 + driveHeading, drivePowers);
+        if (AIM_TURN_PRIORITY && (aiming || flowerTurning) && rotate != 0) {
+            // A wheel gets about |forward| + |right| + |turn|: the drive gives up what the turn needs
+            double drive = Math.abs(robotForward) + Math.abs(robotRight);
+            double room = Math.max(0, 1 - Math.abs(rotate));
+            if (drive > room) {
+                double scale = room / drive;
+                robotForward *= scale;
+                robotRight *= scale;
+            }
+        }
+        return Mechanumdrive.setMotorPowers(robotForward, robotRight, rotate, drivePowers);
     }
 
     // Clockwise turn power that brings the intake or the back (whichever is closer) around to the way the left stick
@@ -768,10 +821,14 @@ public class  WorkingBotButtonMap extends PinpointBM {
     }
 
     // targetRate = how fast the target heading moves, rad/s counterclockwise (0 for a target that stays put)
-    private double getAimRotationPower(double error, double targetRate) {
+    // tolerance = radians off where it stops correcting (only follows the target's rate)
+    private double getAimRotationPower(double error, double targetRate, double tolerance) {
+        if (AIM_PROFILE) {
+            return getProfiledRotationPower(error, targetRate, tolerance);
+        }
         // Keeps turning with the target, even inside the tolerance
         double feedforward = targetRate * ROTATE_KF;
-        if (Math.abs(error) < Math.toRadians(ROTATE_TOLERANCE_DEG)) {
+        if (Math.abs(error) < tolerance) {
             return -Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, feedforward));
         }
         // Counterclockwise power: toward the target, minus some for how fast it closes in
@@ -783,6 +840,27 @@ public class  WorkingBotButtonMap extends PinpointBM {
         }
         // Pushing the other way means it comes in too fast, that brakes it
         ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw + feedforward));
+        // Headings grow counterclockwise and rotation power is clockwise
+        return -ccw;
+    }
+
+    // AIM_PROFILE: asks for the turn rate it can still stop from at AIM_DECEL_DPS2 (AIM_RATE_PER_DEG x err close in) on
+    // top of the target's own rate, then power = TURN_KS + TURN_KV x rate + TURN_RATE_KP x (rate - measured rate)
+    private double getProfiledRotationPower(double error, double targetRate, double tolerance) {
+        double errDeg = Math.toDegrees(Math.abs(error));
+        double profileDps = 0;
+        if (Math.abs(error) >= tolerance) {
+            profileDps = Math.min(AIM_MAX_RATE_DPS,
+                    Math.min(Math.sqrt(2 * AIM_DECEL_DPS2 * errDeg), AIM_RATE_PER_DEG * errDeg));
+        }
+        double rateCmd = targetRate + Math.signum(error) * Math.toRadians(profileDps);
+        double volts = Math.min(1.6, robot.getShooterVoltageScale());
+        double ccw = TURN_KV * volts * rateCmd + TURN_RATE_KP * (rateCmd - turnRate);
+        // Static friction: only while it should be turning at all (a few deg/s or more)
+        if (Math.abs(rateCmd) > Math.toRadians(3)) {
+            ccw += Math.signum(rateCmd) * TURN_KS * volts;
+        }
+        ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw));
         // Headings grow counterclockwise and rotation power is clockwise
         return -ccw;
     }
@@ -1335,7 +1413,12 @@ public class  WorkingBotButtonMap extends PinpointBM {
         // In auto shoot mode RT / LT shoot once ready (transfer plus intake to push the balls through), unless g2
         // holds left bumper. The tests shoot with isShootHeld()
         boolean autoMode = autoShootMode && isAutoShootAllowed();
-        autoFeeding = autoMode && !g2.left_bumper && isAutoShootReady(vals[0]);
+        boolean ready = autoMode && !g2.left_bumper && isAutoShootReady(vals[0]);
+        // Right after a counted ball the transfer keeps going (FEED_BRIDGE_SECONDS), the next ball isn't out yet
+        boolean bridging = !ready && autoMode && autoFeeding && !g2.left_bumper && lastAiming && shot != null
+                && shot.valid && !shootCheck.noShotBlocked
+                && System.nanoTime() / 1e9 - lastShotSeconds <= FEED_BRIDGE_SECONDS;
+        autoFeeding = ready || bridging;
         boolean shooting = isShootHeld() || autoFeeding;
         if (debugTelemetry && Double.isFinite(shootCheck.simGap)) {
             telemetry.addData("Auto shoot", "ball now %.1f in, needs %.1f (best %.1f), rpm at release %.0f%s",

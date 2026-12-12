@@ -46,7 +46,20 @@ public class DriveLog {
         voltageSensor = hardwareMap.voltageSensor.iterator().next();
         fileName = opModeName + "_" + new SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new Date()) + "_drive.csv";
         rows.append("t,state,path_t,x,y,heading_deg,vx,vy,omega_dps,lf,rf,lb,rb,lf_v,rf_v,lb_v,rb_v,voltage,")
-                .append("braking,heading_err_deg,path_err_in,busy,loop_ms\n");
+                .append("braking,heading_err_deg,path_err_in,busy,loop_ms,intake,intake_amps,jam,transfer,flower\n");
+    }
+
+    // Mechanism state for the next record(): intake power sent, its last current read (amps, only read while it
+    // pulls in), jam guard (1 = reversing, 2 = gave up), transfer on, flower position
+    private double intakePower, intakeAmps, flower;
+    private int jam;
+    private boolean transfer;
+    public void setMechanisms(double intakePower, double intakeAmps, int jam, boolean transfer, double flower) {
+        this.intakePower = intakePower;
+        this.intakeAmps = intakeAmps;
+        this.jam = jam;
+        this.transfer = transfer;
+        this.flower = flower;
     }
 
     // Call once per loop after follower.update(). getPower() is the cached last command and getVelocity()
@@ -90,7 +103,12 @@ public class DriveLog {
         num(headingErr, 1);
         num(pathErr, 2);
         rows.append(follower.isBusy() ? 1 : 0).append(',');
-        rows.append(Math.round(loopMs * 10) / 10.0).append('\n');
+        rows.append(Math.round(loopMs * 10) / 10.0).append(',');
+        num(intakePower, 2);
+        num(intakeAmps, 2);
+        rows.append(jam).append(',');
+        rows.append(transfer ? 1 : 0).append(',');
+        rows.append(Math.round(flower * 1000) / 1000.0).append('\n');
     }
 
     // Fixed decimals without String.format, which is slow every loop
