@@ -27,7 +27,22 @@ public class ShotCounter {
     // Dips are measured from the target smoothed over this many seconds. Teleop's target can jump 6-10 RPM in one
     // loop, and a jump up looked like a dip (FlywheelControlTest counted one with no balls). 0.2 s still counts 40 of 40
     public static double TARGET_SMOOTHING_TIME = 0.2;
+    // For the logs: the RPM before a ball is the mean of the near-target readings this many seconds before the dip.
+    // One reading is in 3.1 RPM steps, a mean of a few lands between them
+    public static double PRE_DIP_AVERAGE_TIME = 0.1;
+    // For the logs: the hub's velocity is a mean over about the last 50 ms, so a dip shows about this late, seconds.
+    // Estimated from the reading's steps, not measured
+    public static double VELOCITY_LAG = 0.025;
     // ----------------------------------------
+
+    // Last readings, for the log values of a counted ball (64 = 0.3-0.6 s at 5-10 ms loops)
+    private static final int SAMPLES = 64;
+    private final double[] sampleTime = new double[SAMPLES], sampleRpm = new double[SAMPLES],
+            sampleTarget = new double[SAMPLES], sampleAngle = new double[SAMPLES];
+    private int sampleCount = 0;
+    // Log values of the last counted ball, NaN before the first
+    private double shotPreRpm = Double.NaN, shotPreTarget = Double.NaN, shotDipTime = Double.NaN,
+            shotAngle = Double.NaN;
 
     // Null = count on the RPM dip alone
     private final DcMotorEx motor;
@@ -63,10 +78,23 @@ public class ShotCounter {
         lastShotTime = Double.NEGATIVE_INFINITY;
         smoothTarget = Double.NaN;
         lastTime = Double.NaN;
+        sampleCount = 0;
+        shotPreRpm = shotPreTarget = shotDipTime = shotAngle = Double.NaN;
     }
 
     // Call every loop while feeding. atSpeed false (still spinning up) never counts a ball
     public void update(double rpm, double rawTargetRPM, double time, boolean atSpeed) {
+        update(rpm, rawTargetRPM, time, atSpeed, Double.NaN);
+    }
+
+    // angle = any angle to log at the ball's dip start (e.g. aim error, deg), NaN for none
+    public void update(double rpm, double rawTargetRPM, double time, boolean atSpeed, double angle) {
+        int k = sampleCount % SAMPLES;
+        sampleTime[k] = time;
+        sampleRpm[k] = rpm;
+        sampleTarget[k] = rawTargetRPM;
+        sampleAngle[k] = angle;
+        sampleCount++;
         if (Double.isNaN(smoothTarget) || rawTargetRPM <= 0 || TARGET_SMOOTHING_TIME <= 0) {
             smoothTarget = rawTargetRPM;
         } else {
@@ -88,9 +116,7 @@ public class ShotCounter {
         }
         if (dipStart >= 0) {
             if (confirmed()) {
-                shots++;
-                lastShotTime = time;
-                dipStart = -1;
+                countShot(time);
             } else if (time - dipStart > CONFIRM_TIME) {
                 // Just noise
                 dipStart = -1;
@@ -114,11 +140,102 @@ public class ShotCounter {
             }
             dipStart = time;
             if (confirmed()) {
-                shots++;
-                lastShotTime = time;
-                dipStart = -1;
+                countShot(time);
             }
         }
+    }
+
+    private void countShot(double time) {
+        shots++;
+        lastShotTime = time;
+        dipStart = -1;
+        takeShotSamples();
+    }
+
+    // From the saved readings: the last one within RECOVER_RPM of the target before the dip, the mean of the near
+    // ones up to PRE_DIP_AVERAGE_TIME before it, and the dip start = halfway to the next reading less VELOCITY_LAG
+    private void takeShotSamples() {
+        int newest = sampleCount - 1;
+        int oldest = Math.max(0, sampleCount - SAMPLES);
+        int last = newest;
+        while (last >= oldest && sampleRpm[last % SAMPLES] < sampleTarget[last % SAMPLES] - RECOVER_RPM) {
+            last--;
+        }
+        if (last < oldest) {
+            shotPreRpm = shotPreTarget = shotDipTime = shotAngle = Double.NaN;
+            return;
+        }
+        double lastTimeNear = sampleTime[last % SAMPLES];
+        double sumRpm = 0, sumTarget = 0;
+        int n = 0;
+        for (int i = last; i >= oldest && lastTimeNear - sampleTime[i % SAMPLES] <= PRE_DIP_AVERAGE_TIME; i--) {
+            int j = i % SAMPLES;
+            if (sampleRpm[j] >= sampleTarget[j] - RECOVER_RPM) {
+                sumRpm += sampleRpm[j];
+                sumTarget += sampleTarget[j];
+                n++;
+            }
+        }
+        shotPreRpm = sumRpm / n;
+        shotPreTarget = sumTarget / n;
+        double after = last < newest ? sampleTime[(last + 1) % SAMPLES] : lastTimeNear;
+        shotDipTime = (lastTimeNear + after) / 2 - VELOCITY_LAG;
+        shotAngle = angleAt(shotDipTime, oldest, newest);
+    }
+
+    // The saved angle at time t, straight line between the readings around it
+    private double angleAt(double t, int oldest, int newest) {
+        for (int i = newest; i > oldest; i--) {
+            int a = (i - 1) % SAMPLES, b = i % SAMPLES;
+            if (sampleTime[a] <= t) {
+                double span = sampleTime[b] - sampleTime[a];
+                double f = span > 0 ? Math.min(1, (t - sampleTime[a]) / span) : 0;
+                return sampleAngle[a] + f * (sampleAngle[b] - sampleAngle[a]);
+            }
+        }
+        return sampleAngle[oldest % SAMPLES];
+    }
+
+    // For the logs: the saved readings from the last `seconds` up to the newest, oldest first, as
+    // "<seconds before the newest>:<rpm>" separated by spaces (no commas, so it fits in one CSV field)
+    public String recentReadings(double seconds) {
+        StringBuilder b = new StringBuilder();
+        int newest = sampleCount - 1;
+        if (newest < 0) {
+            return "";
+        }
+        double tNewest = sampleTime[newest % SAMPLES];
+        int first = newest;
+        while (first > Math.max(0, sampleCount - SAMPLES) && tNewest - sampleTime[(first - 1) % SAMPLES] <= seconds) {
+            first--;
+        }
+        for (int i = first; i <= newest; i++) {
+            int j = i % SAMPLES;
+            if (b.length() > 0) {
+                b.append(' ');
+            }
+            b.append(String.format(java.util.Locale.US, "%.3f:%.1f", tNewest - sampleTime[j], sampleRpm[j]));
+        }
+        return b.toString();
+    }
+
+    // Last counted ball: mean RPM and target just before its dip, NaN before the first ball
+    public double getShotPreRpm() {
+        return shotPreRpm;
+    }
+
+    public double getShotPreTarget() {
+        return shotPreTarget;
+    }
+
+    // Estimated time the ball hit the flywheel, same clock as update()
+    public double getShotDipTime() {
+        return shotDipTime;
+    }
+
+    // The angle passed to update() at getShotDipTime(), NaN if none was passed
+    public double getShotAngle() {
+        return shotAngle;
     }
 
     private boolean confirmed() {

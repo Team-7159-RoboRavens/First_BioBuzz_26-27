@@ -24,8 +24,8 @@ public abstract class SimpleParkBase extends OpMode {
     // Gap between the robot and the park wall once parked, inches
     protected static final double PARK_OFF_WALL = 3;
     // Park spots along the park wall, measured from the start y
-    protected static final double LEFT_PARK_FROM_START = 6.25;
-    protected static final double RIGHT_PARK_FROM_START = 35.9551282051282;
+    protected static final double LEFT_PARK_FROM_START = 9.25;
+    protected static final double RIGHT_PARK_FROM_START = 40.9551282051282;
 
     // Blue starts with its back on the x = 144 (park) wall and its side on the y = 0 wall, facing -x
     public static final Pose BLUE_START = new Pose(

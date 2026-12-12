@@ -119,6 +119,9 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
         double[] row;
         double dipMin;
         int loopsBefore;
+        // Mean RPM / target of the near-target loops up to ShotCounter.PRE_DIP_AVERAGE_TIME before the dip, the dip
+        // start time (halfway to the next loop less ShotCounter.VELOCITY_LAG), heading and heading error then
+        double preRpm, preTarget, dipTime, dipHeading, dipHeadingErr;
     }
     private final List<Ball> ballList = new ArrayList<>();
     private static final int TAG_LONG = 1, TAG_SHORT = 2, TAG_LEFT = 4, TAG_RIGHT = 8;
@@ -511,9 +514,42 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
         ball.row = row;
         ball.dipMin = dipMin;
         ball.loopsBefore = newest - i;
+        double sumRpm = 0, sumTarget = 0;
+        int n = 0;
+        for (int k = i; k >= oldest && row[0] - history[k % HISTORY][0] <= ShotCounter.PRE_DIP_AVERAGE_TIME; k--) {
+            double[] h = history[k % HISTORY];
+            if (h[11] >= h[10] - ShotCounter.RECOVER_RPM) {
+                sumRpm += h[11];
+                sumTarget += h[10];
+                n++;
+            }
+        }
+        ball.preRpm = sumRpm / n;
+        ball.preTarget = sumTarget / n;
+        double after = i < newest ? history[(i + 1) % HISTORY][0] : row[0];
+        ball.dipTime = (row[0] + after) / 2 - ShotCounter.VELOCITY_LAG;
+        ball.dipHeading = historyAt(ball.dipTime, 4, oldest, newest, true);
+        ball.dipHeadingErr = historyAt(ball.dipTime, 9, oldest, newest, true);
         ballList.add(ball);
         Log.i("StrafeShoot", String.format(Locale.US, "ball %d: rpm %.0f target %.0f, heading err %.2f deg, dist %.1f",
                 balls, row[11], row[10], headingErr, row[13]));
+    }
+
+    // Column c of the history at time t, straight line between the loops around it. angle = degrees, wrapped
+    private double historyAt(double t, int c, int oldest, int newest, boolean angle) {
+        for (int k = newest; k > oldest; k--) {
+            double[] a = history[(k - 1) % HISTORY], b = history[k % HISTORY];
+            if (a[0] <= t) {
+                double span = b[0] - a[0];
+                double f = span > 0 ? Math.min(1, (t - a[0]) / span) : 0;
+                double d = b[c] - a[c];
+                if (angle) {
+                    d = Math.IEEEremainder(d, 360);
+                }
+                return a[c] + f * d;
+            }
+        }
+        return history[oldest % HISTORY][c];
     }
 
     private static void appendRow(Formatter f, double[] r) {
@@ -535,15 +571,17 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     // Written when the hold ends and again at stop, so tags pressed after the hold are saved too
     private void save() {
         StringBuilder shotLog = new StringBuilder("ball," + HEADER.replace("\n",
-                ",dip_min_rpm,loops_before_count,speed,accel\n"));
+                ",dip_min_rpm,loops_before_count,speed,accel,pre_rpm,pre_target_rpm,pre_rpm_err,dip_time_s,"
+                        + "dip_heading_deg,dip_heading_err_deg\n"));
         Formatter shotFormatter = new Formatter(shotLog, Locale.US);
         for (int b = 0; b < ballList.size(); b++) {
             Ball ball = ballList.get(b);
             double[] r = ball.row;
             shotFormatter.format("%d,", b + 1);
             appendRow(shotFormatter, r);
-            shotFormatter.format(",%.0f,%d,%.1f,%.1f\n", ball.dipMin, ball.loopsBefore, Math.hypot(r[5], r[6]),
-                    Math.hypot(r[30], r[31]));
+            shotFormatter.format(",%.0f,%d,%.1f,%.1f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f\n", ball.dipMin, ball.loopsBefore,
+                    Math.hypot(r[5], r[6]), Math.hypot(r[30], r[31]), ball.preRpm, ball.preTarget,
+                    ball.preRpm - ball.preTarget, ball.dipTime, ball.dipHeading, ball.dipHeadingErr);
         }
         if (balls > 0) {
             shotLog.append(String.format(Locale.US,

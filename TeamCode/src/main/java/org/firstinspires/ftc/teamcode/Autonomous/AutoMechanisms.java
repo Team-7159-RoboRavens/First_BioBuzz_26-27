@@ -1,5 +1,7 @@
 package org.firstinspires.ftc.teamcode.Autonomous;
 
+import android.util.Log;
+
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
@@ -51,6 +53,10 @@ public class AutoMechanisms {
     // Wanted intake power and the last power sent
     private double intakeCommand = 0;
     private double intakeSent = Double.NaN;
+    // A battery dip makes the hub cut the motor and it stays off, so restart it when it draws nothing this long
+    public static double INTAKE_DEAD_AMPS = 0.1;
+    public static double INTAKE_DEAD_SECONDS = 0.3;
+    private final ElapsedTime intakeAliveTimer = new ElapsedTime();
 
     public Servo flowerServo;
 
@@ -87,6 +93,7 @@ public class AutoMechanisms {
     // Last commanded state, so the same hub command isn't sent every loop
     private double flywheelRPM = 0;
     private boolean feederOn = true;
+    private boolean transferUsed = false;
     private double flowerPosition = Double.NaN;
 
     public void spinUpFlywheel(double rpm) {
@@ -119,7 +126,8 @@ public class AutoMechanisms {
     }
 
     private void setIntake(double power) {
-        intakeCommand = power;
+        // Off until the transfer has turned on once, in every auto
+        intakeCommand = transferUsed ? power : 0;
         applyIntake();
     }
 
@@ -130,6 +138,26 @@ public class AutoMechanisms {
             intakeMotor.setPower(power);
             intakeSent = power;
         }
+        restartDeadIntake();
+    }
+
+    private void restartDeadIntake() {
+        // Only while pulling in, the jam guard reads the current then
+        if (!IntakeJamGuard.ENABLED || intakeSent != intakeCommand || intakeCommand >= -IntakeJamGuard.MIN_POWER
+                || intakeJamGuard.getCurrent() >= INTAKE_DEAD_AMPS) {
+            intakeAliveTimer.reset();
+            return;
+        }
+        if (intakeAliveTimer.seconds() < INTAKE_DEAD_SECONDS) {
+            return;
+        }
+        intakeAliveTimer.reset();
+        // 0 first, the SDK skips a power it thinks the motor already has
+        intakeMotor.setPower(0);
+        intakeMotor.setMotorDisable();
+        intakeMotor.setMotorEnable();
+        intakeMotor.setPower(intakeSent);
+        Log.i("AutoMechanisms", "intake drew no current, restarted it");
     }
 
     // false = a lower RPM only coasts down. Only the custom flywheel control, the hub PID always can brake
@@ -145,6 +173,7 @@ public class AutoMechanisms {
     }
 
     public void extendFeeder() {
+        transferUsed = true;
         if (!feederOn) {
             transferServo.setPower(SHOOT_FEED_POWER);
             feederOn = true;

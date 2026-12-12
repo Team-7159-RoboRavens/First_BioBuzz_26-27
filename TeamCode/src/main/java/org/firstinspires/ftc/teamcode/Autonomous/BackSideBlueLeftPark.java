@@ -3,7 +3,7 @@ package org.firstinspires.ftc.teamcode.Autonomous;
 import com.pedropathing.math.Pose;
 import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 
-// Parks left from shoot pose 2 without the extra flower, see BackSideBlueBase
+// Parks left after volley 3 without the extra flower, see BackSideBlueBase
 @Autonomous(name = "BackSideBlueLeftPark")
 public class BackSideBlueLeftPark extends BackSideBlueBase {
     // Same as ThreeCycleBlueLeftPark

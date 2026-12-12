@@ -11,34 +11,27 @@ public abstract class ThreeCycleRedBase extends ThreeCycleAutoBase {
 
     protected static final Pose INTAKE_POSE = new Pose(12.4511, 10.1444, Math.toRadians(180));
     protected static final Pose INTAKE_CONTROL = new Pose(48.2401, 4.3544);
-    // Pre-shoot 2 and shoot 2 moved 3.5 in toward the wall to match where the robot actually ends up, then pre-shoot 2 back out 1.5 in
-    // Volleys 2 and 3 aim this many degrees to the shooter's left (counterclockwise). 2026-12-04: at 0 they went in on
-    // the shooter's right edge every time. Teleop's shot math (with its 2.3 deg trim) aims at 107.6 here and 108.4 at
-    // shoot pose 2, 7-8.4 deg left; the model gave ~2 in of room at 0 where the balls touched, about 3 deg more
-    protected static final double SHOT_2_3_AIM_LEFT_DEG = 8;
-    protected static final Pose PRE_SHOOT_POSE_2 = new Pose(53.341, 124.3466, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
+    // Volleys 2 and 3 aim this many degrees to the shooter's left (counterclockwise). At 0 they hit the right edge
+    // 3.5 = middle of the shot model's most forgiving headings, 2 to 5 (2026-12-12, was 4.9)
+    protected static final double SHOT_2_3_AIM_LEFT_DEG = 3.5;
+    protected static final Pose PRE_SHOOT_POSE_2 = new Pose(53.341, 126.3666, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
     // RPM for volleys 2 and 3: the clearance model's best RPM at each pose and the auto's heading (2026-12-06, ball
     // speed 1.150, lip raised 3.5 in; at 1.115 it was 189.8 / 189.8). Model range ~182-189 / 183-191
     // 195 / 200 shot just over every time
-    protected static final double SHOT_2_RPM = 185.8;
-    protected static final double SHOT_3_RPM = 186.8;
-    // 1.5 in off the wall, the flower pickup ran into it
-    // 2026-12-08: was (52.341, 128.1444). Pushed the wall until the 2 s timeout in every 12-05 to 12-07 run,
-    // stopped at (52.4-53.1, 127.2-127.4). Now where it stopped, 0.2 in back off the wall
-    protected static final Pose SHOOT_POSE_2 = new Pose(52.75, 127.05, Math.toRadians(100 + SHOT_2_3_AIM_LEFT_DEG));
+    protected static final double SHOT_2_RPM = 187.9;
+    protected static final double SHOT_3_RPM = SHOT_2_RPM;
+    // Volley 3 flower, square to the wall. Intake at the same spot as the old angled pickup
+    protected static final Pose FLOWER_POSE = new Pose(51.65, 127.45, Math.toRadians(90));
     protected static final Pose SHOOT_2_CONTROL = new Pose(29.4217, 94.615);
     protected static final Pose SHOOT_2_CONTROL_2 = new Pose(29.4217, 94.615);
     protected static final Pose PARK_CONTROL = new Pose(37.4579, 80.1452);
 
-    // Extra flower on the park wall, set by hand so the 3.5 in shoot 2 shift doesn't push the pickup into the wall
-    // 2026-12-08: was (13.0401, 46.4453). Stopped against the wall at (16.8-17.5, 46.6-46.8)
-    // in both 12-06 / 12-07 runs. Now where it stops, no farther out, so it still touches the flower
-    // 2026-12-10: x 17.2 -> 1 in closer to the wall (driver's request). A stall at the wall now counts as there
-    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(16.2, 46.7, Math.toRadians(190));
+    // Extra flower on the park wall, square to it. Intake at the same spot as the old angled pickup
+    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(17.2, 47.98, Math.toRadians(180));
     // Was (16.8379, 47.4453), the robot turned into the flower that close to the wall
     protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
     protected static final Pose EXTRA_PARK_CONTROL = new Pose(24.5401, 70.6444);
-    // Shoot pose 2 to the extra flower bends out toward the park wall, the straight line ran into the HIVE
+    // Volley 2 spot to the extra flower bends out toward the park wall, the straight line ran into the HIVE
     protected static final Pose EXTRA_APPROACH_CONTROL = new Pose(20, 112);
 
     // First shoot pose to pre-shoot pose 2 when the first shoot CELL tipped, around the HIVE on the park wall side.
@@ -56,7 +49,7 @@ public abstract class ThreeCycleRedBase extends ThreeCycleAutoBase {
     @Override protected Pose getIntakePose() { return INTAKE_POSE; }
     @Override protected Pose getIntakeControl() { return INTAKE_CONTROL; }
     @Override protected Pose getPreShootPose2() { return PRE_SHOOT_POSE_2; }
-    @Override protected Pose getShootPose2() { return SHOOT_POSE_2; }
+    @Override protected Pose getFlowerPose() { return FLOWER_POSE; }
     @Override protected Pose getShoot2Control() { return SHOOT_2_CONTROL; }
     @Override protected Pose getShoot2Control2() { return SHOOT_2_CONTROL_2; }
     @Override protected Pose getParkControl() { return PARK_CONTROL; }

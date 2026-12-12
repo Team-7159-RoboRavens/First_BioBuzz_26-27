@@ -8,7 +8,7 @@ import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 public class ThreeCycleRedLeftPark extends ThreeCycleRedBase {
     private final Pose parkPose = new Pose(13.0326, 121.3144, Math.toRadians(0));
 
-    // 10 in closer to shoot pose 2 than the shared park control
+    // 10 in closer to the volley 2 spot than the shared park control
     private final Pose parkControl = new Pose(40.5541, 99.6534);
 
     @Override protected Pose getParkPose() { return parkPose; }

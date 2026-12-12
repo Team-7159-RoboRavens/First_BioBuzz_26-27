@@ -3,7 +3,7 @@ package org.firstinspires.ftc.teamcode.Autonomous;
 import com.pedropathing.math.Pose;
 import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 
-// Picks up the extra flower on the park wall after shoot pose 2, then parks right, see BackSideBlueBase
+// Picks up the extra flower on the park wall after volley 3, then parks right, see BackSideBlueBase
 @Autonomous(name = "BackSideBlueRightPark")
 public class BackSideBlueRightPark extends BackSideBlueBase {
     private final Pose parkPose = new Pose(130.9674, 50.5607, Math.toRadians(180));
