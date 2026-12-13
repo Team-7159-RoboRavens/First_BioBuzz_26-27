@@ -148,7 +148,7 @@ public class Robot {
             flowerServo = hardwareMap.get(Servo.class, "flowerServo");
             shootMotor = hmap.get(DcMotorEx.class, "shootMotor");
             intakeMotor1 = hmap.get(DcMotorEx.class, "intakeMotor");
-            transferServo.setDirection(CRServo.Direction.REVERSE);
+            transferServo.setDirection(CRServo.Direction.FORWARD);
             intakeMotor1.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
             intakeMotor1.setDirection(DcMotor.Direction.REVERSE);
             intakeJamGuard = new IntakeJamGuard(intakeMotor1, 1);

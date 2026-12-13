@@ -27,8 +27,9 @@ public class ShotCalculator {
     // 2026-12-06 tripod video: at 73-80 in shots at the model RPM went in high or over the top, none short, so
     // 2026-12-06: the -3.3 (38-60 in) / -4 (78 in) trims went into the ball speed (now 1.150 with the raised lip), so 0
     // 2026-12-09: +1 at 52-60 in (0 at 45 and 70 in): 12-07 at 55 in one ball short on the lip, the next just over it
-    public static double[] RPM_TRIM_DISTANCE = {45, 52, 60, 70};
-    public static double[] RPM_TRIM = {0, 1, 1, 0};
+    // 2026-12-12: 55-62 in was 6 in / 5 long / 0 short on tagged teleop shots, so -1 from 55 in out (driver)
+    public static double[] RPM_TRIM_DISTANCE = {45, 52, 55, 85, 90};
+    public static double[] RPM_TRIM = {0, 1, -1, -1, 0};
     public static double MIN_RPM = 120;
     public static double MAX_RPM = 320;
 

@@ -106,8 +106,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Triggers past this count as pressed
     public static double INTAKE_TRIGGER_PRESSED = 0.1;
     // g2 y runs the transfer forward this long (the preload), seconds
-    // 2026-12-10: 0.15 -> 0.35, same as the autos' TRANSFER_TAIL_TIME
-    public static double TRANSFER_STEP_SECONDS = 0.35;
+    // Same as the autos' TRANSFER_TAIL_TIME. 192 rpm servo: 0.35 x 94/192, plus 10% for spinning up
+    public static double TRANSFER_STEP_SECONDS = 0.19;
     private long transferStepEndNanos = 0;
     // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
     private final AutoShootCheck shootCheck = new AutoShootCheck();
@@ -117,7 +117,9 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // starting, later balls p10 0.40 s, median 0.50). With 0.15 it waited out every shot's RPM dip although the
     // flywheel is back in about 0.24 s, before the next ball gets there. The release RPM is still held within
     // AutoShootCheck.MAX_RELEASE_RPM_RATE x this of the RPM now. Lower it if balls after the first go short
-    public static double FEED_LEAD_TIME = 0.3;
+    // Times above are with the old 94 rpm servo. 2026-12-12: 0.3 -> 0.25 for the 192 rpm one. Replayed on auto
+    // volley logs: 0.15 stopped on half the loops while the flywheel was recovering, nearly all for nothing
+    public static double FEED_LEAD_TIME = 0.25;
     // FEED_LEAD_TIME only within this many seconds of the last counted shot (the rest of a volley). A volley's first
     // ball may already sit high and leave in 0.28 s, so it uses RELEASE_DELAY
     public static double FEED_LEAD_AFTER_SHOT_SECONDS = 3;
@@ -133,7 +135,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // a shot from here, g2 not holding). The next ball can't leave that soon (12-11 logs: balls in a running feed came
     // 0.46 s apart at p5, 0.56 median), and the check then decides for that ball as before. Stopping and restarting in
     // the dip cost ~0.36 s a time. 0 = off
-    public static double FEED_BRIDGE_SECONDS = 0.25;
+    // Times above are with the old 94 rpm servo. 2026-12-12: 0.25 -> 0.12 for the 192 rpm one
+    public static double FEED_BRIDGE_SECONDS = 0.12;
     public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------

@@ -45,7 +45,7 @@ public class PreMatchCheck extends LinearOpMode {
     public static double FLYWHEEL_RPM = 190;
     public static double FLYWHEEL_TOLERANCE = 5;
     public static double FLYWHEEL_TIMEOUT = 4;
-    public static double TRANSFER_SECONDS = 0.5;
+    public static double TRANSFER_SECONDS = 0.25;
     // ----------------------------------------
 
     private static final double MM_PER_INCH = 25.4;

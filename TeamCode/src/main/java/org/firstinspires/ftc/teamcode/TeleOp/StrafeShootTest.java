@@ -46,7 +46,8 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     public static double ZONE_SHOOT_TIMEOUT = 20;
     // Keeps feeding and strafing this long after the last counted ball, so its dip is logged and a miscounted ball
     // still gets out. Balls left 0.8-1.2 s apart on 2026-11-30, and 0.4 s left the 4th ball in
-    public static double AFTER_LAST_SHOT = 1.5;
+    // 2026-12-12: 1.5 -> 0.75, faster transfer servo
+    public static double AFTER_LAST_SHOT = 0.75;
     // Seconds sitting still in front of the HIVE at the end. The time to drive there is not counted
     public static double HOLD_SECONDS = 10;
     // Counts as arrived in front of the HIVE this close, inches, and below this speed, in/s

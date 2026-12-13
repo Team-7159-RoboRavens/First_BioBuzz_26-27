@@ -14,4 +14,13 @@ public class ExtraLoadWallAutoRed extends ExtraLoadAutoRed {
     protected PathState afterThirdVolley() {
         return PathState.WALL_APPROACH;
     }
+
+    // After the extra flower back to the first shoot pose (where GardenCycle shoots) if there is time, shoots there
+    // without the Limelight check, then parks
+    @Override protected boolean returnOnlyIfTime() { return true; }
+    @Override protected boolean crossIfNotUp() { return false; }
+    @Override
+    protected boolean waitForUpBefore(PathState shot) {
+        return shot != PathState.SHOOT_RETURN && super.waitForUpBefore(shot);
+    }
 }

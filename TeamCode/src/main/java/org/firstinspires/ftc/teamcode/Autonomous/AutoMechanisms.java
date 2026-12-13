@@ -38,7 +38,7 @@ public class AutoMechanisms {
     public static final double INTAKE_WITH_TRANSFER_POWER = -1.0;
 
     // FIX: Changed from 1.0 to -1.0 to spin the continuous servo in the opposite direction
-    public static final double SHOOT_FEED_POWER = -1.0;
+    public static final double SHOOT_FEED_POWER = 1.0;
 
     private final DcMotorEx flywheel;
     public final DcMotorEx intakeMotor;
