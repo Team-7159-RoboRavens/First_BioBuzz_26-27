@@ -6,7 +6,7 @@ import com.pedropathing.math.Pose;
 public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     // Start: intake on the y = 144 wall, park side edge 46.770 in - 46.989 mm from the park wall
     protected static final Pose SHOOT_POSE_1 = new Pose(88.7599, 132.3556, Math.toRadians(90));
-    protected static final Pose SHOOT_POSE_1_0 = new Pose(88.7599, 129.3556, Math.toRadians(90));
+    public static final Pose SHOOT_POSE_1_0 = new Pose(88.7599, 129.3556, Math.toRadians(90));
     protected static final Pose SHOOT_POSE_1_1 = new Pose(84.7599, 122.3556, Math.toRadians(0));
 
     protected static final Pose INTAKE_POSE = new Pose(132.0489, 133.8556, Math.toRadians(0));
@@ -22,13 +22,13 @@ public abstract class ThreeCycleBlueBase extends ThreeCycleAutoBase {
     protected static final double SHOT_2_RPM = 187.8;
     protected static final double SHOT_3_RPM = SHOT_2_RPM;
     // Volley 3 flower, square to the wall. Intake at the same spot as the old angled pickup
-    protected static final Pose FLOWER_POSE = new Pose(94.6, 16.55, Math.toRadians(-90));
+    public static final Pose FLOWER_POSE = new Pose(94.6, 16.55, Math.toRadians(-90));
     protected static final Pose SHOOT_2_CONTROL = new Pose(114.5783, 49.385);
     protected static final Pose SHOOT_2_CONTROL_2 = new Pose(114.5783, 49.385);
     protected static final Pose PARK_CONTROL = new Pose(106.5421, 63.8548);
 
     // Extra flower on the park wall, square to it. Intake at the same spot as the old angled pickup
-    protected static final Pose EXTRA_INTAKE_END_POSE = new Pose(126.8, 96.43, Math.toRadians(0));
+    public static final Pose EXTRA_INTAKE_END_POSE = new Pose(126.8, 96.43, Math.toRadians(0));
     // Was (128.6621, 96.5547), the robot turned into the flower that close to the wall
     protected static final Pose EXTRA_APPROACH_POSE = behind(EXTRA_INTAKE_END_POSE, EXTRA_APPROACH_DISTANCE);
     protected static final Pose EXTRA_PARK_CONTROL = new Pose(119.4599, 73.3556);

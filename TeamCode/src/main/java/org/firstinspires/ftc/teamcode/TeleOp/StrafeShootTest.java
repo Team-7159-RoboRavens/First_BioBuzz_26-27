@@ -178,7 +178,11 @@ public abstract class StrafeShootTest extends TeleOpWorkingBot {
     @Override
     protected WorkingBotButtonMap createButtonMap() {
         // Always from the corner, even after an auto
-        TeleOpData.setAutoEndPose(isRed() ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START);
+        // In memory only, the saved file stays the auto's
+        TeleOpData.autoEndPose = isRed() ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START;
+        TeleOpData.autoEndNanos = System.nanoTime();
+        TeleOpData.autoFinished = true;
+        TeleOpData.autoRed = isRed();
         odometryOnly = new KalmanPositionFilter(TeleOpData.autoEndPose);
         testBm = new TestButtonMap(this, robot, isRed());
         testBm.radial = radial();

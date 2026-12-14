@@ -92,10 +92,15 @@ public abstract class TeleOpWorkingBot extends OpMode{
         robot.inputHandlingEnabled = true;
     }
 
-    // Start pose choice (g1 x / y), Limelight check and init warnings, until play
+    // Start pose choice (b on g1 / g2), Limelight check and init warnings, until play
     @Override
     public void init_loop() {
         bm.initLoop();
+    }
+
+    @Override
+    public void start() {
+        bm.onStart();
     }
 
     @Override

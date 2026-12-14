@@ -14,6 +14,8 @@ public abstract class BackSideRedBase extends ThreeCycleRedBase {
     @Override protected double getFirstShotRPM() { return BACK_SHOT_RPM; }
     @Override protected PathState getFirstState() { return PathState.WAIT_FOR_TIP; }
     @Override protected PathState afterFirstVolley() { return PathState.BACK_TO_LOWER; }
+    // 0.8 s longer than the three cycle at the volley 3 flower (2026-12-13)
+    @Override protected double getFlower3PickupTime() { return EXTRA_FLOWER_TIME + 0.8; }
 
     // Both volleys wait for our CELL on this side to be up
     @Override

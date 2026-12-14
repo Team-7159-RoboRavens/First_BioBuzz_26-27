@@ -112,6 +112,8 @@ public class Robot {
         }
         if (robotId == 0 || robotId == 3 || robotId == 4 || robotId == 10) {
             pinpoint = hmap.get(GoBildaPinpointDriver.class, "pinpoint");
+            // Where the last auto left the robot, before the reset below wipes it (TeleOpData.currentAutoPose)
+            TeleOpData.readPinpointBeforeReset(pinpoint);
             pinpoint.setOffsets(startPinpointX, startPinpointY, DistanceUnit.MM);
             pinpoint.setEncoderResolution(GoBildaPinpointDriver.GoBildaOdometryPods.goBILDA_4_BAR_POD);
             pinpoint.setEncoderDirections(GoBildaPinpointDriver.EncoderDirection.REVERSED, GoBildaPinpointDriver.EncoderDirection.REVERSED);

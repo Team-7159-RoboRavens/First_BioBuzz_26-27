@@ -16,11 +16,11 @@ import static com.pedropathing.api.Paths.line;
 // then drives in a straight line to a park spot PARK_OFF_WALL in off the park wall
 public abstract class SimpleParkBase extends OpMode {
     // Measured robot size, inches. The center is 68.627 mm closer to the back than the front
-    protected static final double ROBOT_WIDTH = 453.977 / 25.4;
-    protected static final double ROBOT_FRONT = (452.627 + 68.62673) / 2 / 25.4;
-    protected static final double ROBOT_BACK = (452.627 - 68.62673) / 2 / 25.4;
+    public static final double ROBOT_WIDTH = 453.977 / 25.4;
+    public static final double ROBOT_FRONT = (452.627 + 68.62673) / 2 / 25.4;
+    public static final double ROBOT_BACK = (452.627 - 68.62673) / 2 / 25.4;
     // Inner walls are 141.233 in apart, centered in Pedro's 144 in grid
-    protected static final double WALL_INSET = (144 - 141.233) / 2;
+    public static final double WALL_INSET = (144 - 141.233) / 2;
     // Gap between the robot and the park wall once parked, inches
     protected static final double PARK_OFF_WALL = 3;
     // Park spots along the park wall, measured from the start y
@@ -65,7 +65,10 @@ public abstract class SimpleParkBase extends OpMode {
         follower = Constants.createFollower(hardwareMap);
         mechanisms = new AutoMechanisms(hardwareMap);
         follower.setPose(getStartPose());
-        TeleOpData.setAutoEndPose(getStartPose());
+        AutoEndSave.setUp(this);
+        // Red parks on the x = 0 wall
+        TeleOpData.setAutoAlliance(getStartPose().x() < 72);
+        TeleOpData.setAutoEndPose(getStartPose(), false);
     }
 
     @Override
@@ -83,7 +86,7 @@ public abstract class SimpleParkBase extends OpMode {
         follower.update();
         mechanisms.update();
         Pose pose = follower.pose();
-        TeleOpData.setAutoEndPose(pose);
+        TeleOpData.setAutoEndPose(pose, !follower.isBusy(), follower.velocity().vx, follower.velocity().vy);
         telemetry.addData("busy", follower.isBusy());
         telemetry.addData("x", pose.x());
         telemetry.addData("y", pose.y());
@@ -93,9 +96,8 @@ public abstract class SimpleParkBase extends OpMode {
 
     @Override
     public void stop() {
-        // Teleop starts its field position from here
-        TeleOpData.setAutoEndPose(follower.pose());
-        follower.stop();
+        // Teleop starts its field position from where the robot stops rolling
+        AutoEndSave.settleAndSave(follower, hubs, hardwareMap, !follower.isBusy());
         mechanisms.reset();
     }
 }
