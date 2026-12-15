@@ -33,11 +33,20 @@ public class AutoShootCheck {
     // True = no feed while the clearance model says there is no shot from here. False = the old check feeds the
     // plain aim anyway
     public static boolean BLOCK_NO_SHOT = true;
+    // Rest of a volley (inVolley): feeds while the simulated ball misses by less than this, inches (negative = a miss).
+    // 2026-12-14 Cayden teleop: far volleys stopped 2-8 times between balls with the gap at -1.4 to +0.6 against
+    // ~1.0 needed (aim 0.5-2 deg off, RPM on target). Each ball's own scatter (launch angle sd 2.4 deg) is ~4 in at
+    // 70-80 in, so waiting for those loops gained little. Still stops in a flywheel dip (-4 in and worse)
+    public static double VOLLEY_NEEDED_GAP = -1.5;
+    // With HitChanceAim on, a volley's first ball never needs more than the aim's own gap minus this, inches
+    public static double HIT_CHANCE_BELOW_BEST = 0.4;
 
     // Seconds ahead the release RPM is predicted, NaN = ShotCalculator.RELEASE_DELAY. Only the RPM: the aim and
     // position are always checked at RELEASE_DELAY, so the robot has to be aimed when it feeds. Per check, not a
     // setting: teleop sets its own (WorkingBotButtonMap.FEED_LEAD_TIME), the autos keep the default
     public double rpmLeadTime = Double.NaN;
+    // A ball of this volley already left: VOLLEY_NEEDED_GAP is enough. Per check, set by Cayden teleop
+    public boolean inVolley = false;
 
     // Last check's simulated gap for a ball fed now and the gap it needs, inches. NaN when not simulated
     public double simGap = Double.NaN, neededGap = Double.NaN;
@@ -79,6 +88,13 @@ public class AutoShootCheck {
                     releaseRPM + shot.movingRpmCut);
             if (Double.isFinite(simGap)) {
                 neededGap = Math.max(MIN_GAP, Math.min(GOOD_GAP, shot.clearance - BELOW_BEST));
+                if (HitChanceAim.isOn()) {
+                    // That aim can sit closer to an edge than MIN_GAP: never ask for more than it has, less a bit
+                    neededGap = Math.min(neededGap, shot.clearance - HIT_CHANCE_BELOW_BEST);
+                }
+                if (inVolley) {
+                    neededGap = Math.min(neededGap, VOLLEY_NEEDED_GAP);
+                }
                 return simGap >= neededGap;
             }
         }

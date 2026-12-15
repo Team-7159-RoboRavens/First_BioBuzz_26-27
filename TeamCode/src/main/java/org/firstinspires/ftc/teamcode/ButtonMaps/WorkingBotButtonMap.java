@@ -1,6 +1,7 @@
 package org.firstinspires.ftc.teamcode.ButtonMaps;
 
 import com.pedropathing.math.Pose;
+import org.firstinspires.ftc.teamcode.Shooter.SweepShotConfig;
 import org.firstinspires.ftc.teamcode.Autonomous.SimpleParkBase;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
@@ -88,6 +89,14 @@ public class         WorkingBotButtonMap extends PinpointBM {
     public static double TURN_KV = 0.27;
     // Power per rad/s the robot turns slower than asked. 2026-12-12: 0.15 -> 0.05, the reading lags
     public static double TURN_RATE_KP = 0.05;
+    // Fine aim (useFineAim(), Cayden teleop): the tolerance is this many inches sideways at the shot distance (at least
+    // FINE_AIM_MIN_DEG), and outside it the turn never asks for less than FINE_AIM_CREEP_DPS with the static friction
+    // power always on, so it keeps creeping in instead of stalling. 2026-12-14 Cayden teleop: the plain profile asks
+    // under 2 deg/s inside ~0.7 deg, which drops the friction power, so it sat 0.5-2 deg off at 55-80 in (~1 in of gap
+    // per degree there, the far volleys fed at -1 to +2 in)
+    public static double FINE_AIM_TOLERANCE_INCHES = 0.25;
+    public static double FINE_AIM_MIN_DEG = 0.15;
+    public static double FINE_AIM_CREEP_DPS = 4;
     // While aiming, the drive power is cut so the turn always gets its power (instead of everything scaled down
     // together, which halved the turn at full strafe power). False = the old scaling
     public static boolean AIM_TURN_PRIORITY = true;
@@ -140,6 +149,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // the dip cost ~0.36 s a time. 0 = off
     // Times above are with the old 94 rpm servo. 2026-12-12: 0.25 -> 0.12 for the 192 rpm one
     public static double FEED_BRIDGE_SECONDS = 0.12;
+    // useVolleyFeed(): the rest of a volley is balls within this many seconds of the last one (they come 0.3-0.6 s apart)
+    public static double VOLLEY_FEED_SECONDS = 1.5;
     public boolean isNoShotBlocked() { return shootCheck.noShotBlocked; }
 
     // ---------------- Tuning: strafing (LT) ----------------
@@ -379,6 +390,24 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Field (x, y) power set by the wiggle / strafe
     private double fieldPowerX, fieldPowerY;
 
+    // True = this teleop shoots with SweepShotConfig's settings instead of the older ones. Called from the constructor,
+    // return a constant
+    protected boolean useSweepShotConfig() {
+        return SweepShotConfig.USE_BY_DEFAULT;
+    }
+
+    // True = the aim keeps creeping in slowly to a tighter tolerance (FINE_AIM_*). Return a constant
+    protected boolean useFineAim() {
+        return false;
+    }
+
+    // True = once a ball of this RT / LT press is out, auto shoot keeps feeding the rest unless the simulated ball
+    // misses by more than AutoShootCheck.VOLLEY_NEEDED_GAP (within VOLLEY_FEED_SECONDS of the last ball). Return a
+    // constant
+    protected boolean useVolleyFeed() {
+        return false;
+    }
+
     public WorkingBotButtonMap(OpMode op, Robot r, boolean red) {
         super(op, r);
         robot = r;
@@ -420,6 +449,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 ? autoAge : Double.NaN;
         cornerPose = red ? SimpleParkBase.RED_START : SimpleParkBase.BLUE_START;
         setStartPose(autoPose != null);
+        // Shot settings for this op mode: the older ones, or the RPM sweep fit (SweepShotConfig), picked in code
+        SweepShotConfig.apply(useSweepShotConfig());
         // The model's RPM by distance, for when not aiming and as the model's starting guess. Made on the PC
         // (tools/gen_model_table.ps1). If the settings changed since, it's built here on its own thread (a few seconds,
         // the tested table is used until then)
@@ -708,13 +739,20 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 flowerTurning = false;
             }
         } else if (!driverRotating && aiming && shotValid) {
-            double tolerance = Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
-                    Math.atan2(ROTATE_TOLERANCE_INCHES, Math.max(1, shot.distance)));
-            rotate = getAimRotationPower(headingError, shot.headingRate, tolerance);
+            if (useFineAim() && AIM_PROFILE) {
+                double tolerance = Math.max(Math.toRadians(FINE_AIM_MIN_DEG), Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
+                        Math.atan2(FINE_AIM_TOLERANCE_INCHES, Math.max(1, shot.distance))));
+                rotate = getProfiledRotationPower(headingError, shot.headingRate, tolerance, FINE_AIM_CREEP_DPS);
+            } else {
+                double tolerance = Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
+                        Math.atan2(ROTATE_TOLERANCE_INCHES, Math.max(1, shot.distance)));
+                rotate = getAimRotationPower(headingError, shot.headingRate, tolerance);
+            }
         } else if (!driverRotating && !aiming && g1.right_bumper) {
             rotate = getTravelTurnPower(forward, right, driveHeading);
             travelTurning = true;
         }
+        lastDriveMode = autoDriving ? "auto" : flowerTurning ? "flower" : aiming ? "aim" : travelTurning ? "rb" : "";
 
         if (debugTelemetry) {
             telemetry.addData("Field pose", "known(%b) x(%.1f) y(%.1f) heading(%.1f deg)", fieldPoseKnown,
@@ -839,7 +877,11 @@ public class         WorkingBotButtonMap extends PinpointBM {
         } else if (!travelIntakeLeads && Math.abs(intakeError) + switchMargin < Math.abs(backError)) {
             travelIntakeLeads = true;
         }
-        double error = travelIntakeLeads ? intakeError : backError;
+        return travelTurnPower(travelIntakeLeads ? intakeError : backError);
+    }
+
+    // Clockwise turn power for the right bumper turn, error = counterclockwise radians to the drive direction
+    protected double travelTurnPower(double error) {
         if (Math.abs(error) < Math.toRadians(TRAVEL_TURN_TOLERANCE_DEG)) {
             return 0;
         }
@@ -910,7 +952,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // tolerance = radians off where it stops correcting (only follows the target's rate)
     protected double getAimRotationPower(double error, double targetRate, double tolerance) {
         if (AIM_PROFILE) {
-            return getProfiledRotationPower(error, targetRate, tolerance);
+            return getProfiledRotationPower(error, targetRate, tolerance, 0);
         }
         // Keeps turning with the target, even inside the tolerance
         double feedforward = targetRate * ROTATE_KF;
@@ -931,19 +973,22 @@ public class         WorkingBotButtonMap extends PinpointBM {
     }
 
     // AIM_PROFILE: asks for the turn rate it can still stop from at AIM_DECEL_DPS2 (AIM_RATE_PER_DEG x err close in) on
-    // top of the target's own rate, then power = TURN_KS + TURN_KV x rate + TURN_RATE_KP x (rate - measured rate)
-    private double getProfiledRotationPower(double error, double targetRate, double tolerance) {
+    // top of the target's own rate, then power = TURN_KS + TURN_KV x rate + TURN_RATE_KP x (rate - measured rate).
+    // creepDps > 0 (fine aim): outside the tolerance it asks for at least that and always adds the static friction power
+    private double getProfiledRotationPower(double error, double targetRate, double tolerance, double creepDps) {
         double errDeg = Math.toDegrees(Math.abs(error));
         double profileDps = 0;
-        if (Math.abs(error) >= tolerance) {
+        boolean outside = Math.abs(error) >= tolerance;
+        if (outside) {
             profileDps = Math.min(AIM_MAX_RATE_DPS,
                     Math.min(Math.sqrt(2 * AIM_DECEL_DPS2 * errDeg), AIM_RATE_PER_DEG * errDeg));
+            profileDps = Math.max(profileDps, creepDps);
         }
         double rateCmd = targetRate + Math.signum(error) * Math.toRadians(profileDps);
         double volts = Math.min(1.6, robot.getShooterVoltageScale());
         double ccw = TURN_KV * volts * rateCmd + TURN_RATE_KP * (rateCmd - turnRate);
         // Static friction: only while it should be turning at all (2 deg/s = 0.5 deg off)
-        if (Math.abs(rateCmd) > Math.toRadians(2)) {
+        if (Math.abs(rateCmd) > Math.toRadians(2) || (creepDps > 0 && outside)) {
             ccw += Math.signum(rateCmd) * TURN_KS * volts;
         }
         ccw = Math.max(-ROTATE_MAX_POWER, Math.min(ROTATE_MAX_POWER, ccw));
@@ -1326,7 +1371,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
         return true;
     }
 
-    // g1 left bumper turns the intake to the nearest flower. Cayden teleop uses it for the mirror drive
+    // g1 left bumper turns the intake to the nearest flower. Cayden teleop turns it off (left bumper intakes there)
     protected boolean flowerTurnEnabled() {
         return true;
     }
@@ -1356,6 +1401,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
         KalmanPositionFilter.FieldPosition p = lastPosition;
         boolean inVolley = System.nanoTime() / 1e9 - lastShotSeconds <= FEED_LEAD_AFTER_SHOT_SECONDS;
         shootCheck.rpmLeadTime = inVolley ? FEED_LEAD_TIME : Double.NaN;
+        shootCheck.inVolley = useVolleyFeed() && lastShots > pressStartShots
+                && System.nanoTime() / 1e9 - lastShotSeconds <= VOLLEY_FEED_SECONDS;
         boolean ready = shootCheck.isReady(shot, true,
                 p != null ? p.xInches : Double.NaN, p != null ? p.yInches : Double.NaN,
                 p != null ? p.headingRadians : 0, velX, velY, accelX, accelY, turnRate, red,
@@ -1379,6 +1426,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     private double maxPinpointMs, maxPositionMs, maxAimMs, maxLimelightMs, maxSlipMs, maxFilterMs;
     // RT or LT held with a known field position, so the robot turns to the shot heading
     private boolean lastAiming = false;
+    private String lastDriveMode = "";
     public boolean isAiming() { return lastAiming; }
     public void takeSectionMaxMs(double[] out) {
         out[0] = maxPinpointMs;
@@ -1437,6 +1485,8 @@ public class         WorkingBotButtonMap extends PinpointBM {
     public double getVelX() { return velX; }
     public double getVelY() { return velY; }
     public double getTurnRate() { return turnRate; }
+    // Log column: what drove the robot this loop (auto = Cayden teleop dpad drive, rb = right bumper turn, blank = hand)
+    public String getDriveMode() { return lastDriveMode; }
     // True once on the strafe line and going back and forth
     public boolean isStrafing() { return strafeStage == StrafeStage.STRAFE; }
     public int getShotsCounted() { return lastShots; }

@@ -12,6 +12,7 @@ import com.pedropathing.utils.Timer;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
+import org.firstinspires.ftc.teamcode.Shooter.SweepShotConfig;
 import org.firstinspires.ftc.teamcode.Autonomous.Essentials.Constants;
 import org.firstinspires.ftc.teamcode.Limelight.HiveTracker;
 import org.firstinspires.ftc.teamcode.Shooter.AutoShootCheck;
@@ -291,7 +292,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double FACE_TRAVEL_MIN_LENGTH = 30;
     // Turn to the travel direction by this much of the path, and start turning to the end heading here
     protected static final double TURN_IN_END = 0.25;
-    protected static final double TURN_OUT_START = 0.7;
+    // Was 0.7: the turn-out then took up to 0.8 of the wheel power at 31-37 in/s. Later = more of it while braking
+    protected static final double TURN_OUT_START = 0.8;
 
     protected PathState pathState;
 
@@ -2009,6 +2011,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
 
         AutoEndSave.setUp(this);
+        // Autos shoot with the older settings, even right after a teleop that used SweepShotConfig
+        SweepShotConfig.apply(SweepShotConfig.USE_BY_DEFAULT);
         TeleOpData.setAutoAlliance(isRed());
         pathTimer = new Timer();
         opModeTimer = new Timer();

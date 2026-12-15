@@ -241,6 +241,8 @@ public abstract class TeleOpWorkingBot extends OpMode{
             // (no tags, not HIVE ids, camera height off, CELL moving, heading check, tilt, outlier).
             // ll_err_x, ll_err_y Limelight minus the filter's estimate when the image was taken (in), ll_err_head_deg tag
             // heading minus odometry heading, ll_dist tag distance (in), means over the row's frames, blank with none
+            // drive_mode: auto = Cayden teleop dpad / a drive (its step name after a colon), rb = right bumper turn,
+            // aim = RT / LT aim, flower = flower turn, blank = by hand
             // ShotCounter dips that didn't count since the last row: sc_slow RPM sagged slowly (MAX_DROP_TIME), sc_low_amps
             // current under CONFIRM_AMPS, sc_amps the highest current read in those
             String status = bm.getLimelightStatus();
@@ -251,7 +253,7 @@ public abstract class TeleOpWorkingBot extends OpMode{
                     + "limelight_ms,slip_ms,filter_ms,tune_ms,drive_ms,flywheel_ms,intake_ms,servo_ms,rest_ms,inside_ms,sdk_ms,"
                     + "shots_counted,sim_gap,needed_gap,best_gap,release_rpm,model_held,no_shot_blocked,"
                     + "ll_conn,ll_results,ll_frames,ll_used,ll_tags,ll_pipe,ll_why,sc_slow,sc_low_amps,sc_amps,"
-                    + "ll_err_x,ll_err_y,ll_err_head_deg,ll_dist\n");
+                    + "ll_err_x,ll_err_y,ll_err_head_deg,ll_dist,drive_mode\n");
         }
         logFormatter.format("%.2f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.2f,%.1f,%d,%d",
                 matchTime.seconds(), lastVoltage, maxLoopSinceLog(), mp.lf, mp.rf, mp.lb, mp.rb,
@@ -303,6 +305,7 @@ public abstract class TeleOpWorkingBot extends OpMode{
                 logFormatter.format(i == 3 ? "%.1f" : "%.3f", limelightError[i]);
             }
         }
+        log.append(',').append(bm.getDriveMode());
         log.append('\n');
         maxButtonMapMs = 0;
         maxOutputMs = 0;

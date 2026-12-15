@@ -2,6 +2,8 @@ package org.firstinspires.ftc.teamcode.Autonomous;
 
 import com.pedropathing.math.Pose;
 
+import org.firstinspires.ftc.teamcode.Shooter.SweepShotConfig;
+
 // Starts on the other side of our HIVE from the three cycle, where our CELL starts down. Waits for the HIVE to tip,
 // shoots, picks up the flower next to it and shoots at the volley 2 spot like three cycle volley 3, then parks
 public abstract class BackSideBlueBase extends ThreeCycleBlueBase {
@@ -10,8 +12,10 @@ public abstract class BackSideBlueBase extends ThreeCycleBlueBase {
     protected static final Pose BACK_START_POSE = new Pose(72 + SimpleParkBase.ROBOT_WIDTH / 2 - 1.5,
             144 - SHOOT_POSE_1.y() + 0.9, Math.toRadians(-90));
     // 3 in toward the HIVE like the three cycle MOVE, turned so the shooter faces our CELL (teleop aim math)
-    protected static final Pose BACK_SHOT_POSE = aimedPose(BACK_START_POSE.x(), BACK_START_POSE.y() + 3, false);
-    protected static final double BACK_SHOT_RPM = aimedRPM(BACK_SHOT_POSE, false);
+    // Worked out with the older shot settings (SweepShotConfig default), whatever op mode ran before
+    protected static final Pose BACK_SHOT_POSE = SweepShotConfig.withDefault(
+            () -> aimedPose(BACK_START_POSE.x(), BACK_START_POSE.y() + 3, false));
+    protected static final double BACK_SHOT_RPM = SweepShotConfig.withDefault(() -> aimedRPM(BACK_SHOT_POSE, false));
 
     @Override protected Pose getStartPose() { return BACK_START_POSE; }
     @Override protected Pose getFirstShotPose() { return BACK_SHOT_POSE; }

@@ -2,12 +2,16 @@ package org.firstinspires.ftc.teamcode.Autonomous;
 
 import com.pedropathing.math.Pose;
 
+import org.firstinspires.ftc.teamcode.Shooter.SweepShotConfig;
+
 // BackSideBlueBase rotated 180 deg about (72, 72), see there. The start y is 0.6 in off the wall (skips the Blue 0.3 in offset)
 public abstract class BackSideRedBase extends ThreeCycleRedBase {
     protected static final Pose BACK_START_POSE = new Pose(
             144 - BackSideBlueBase.BACK_START_POSE.x(), 144 - SHOOT_POSE_1.y() - 0.6, Math.toRadians(90));
-    protected static final Pose BACK_SHOT_POSE = aimedPose(BACK_START_POSE.x(), BACK_START_POSE.y() - 3, true);
-    protected static final double BACK_SHOT_RPM = aimedRPM(BACK_SHOT_POSE, true);
+    // Worked out with the older shot settings (SweepShotConfig default), whatever op mode ran before
+    protected static final Pose BACK_SHOT_POSE = SweepShotConfig.withDefault(
+            () -> aimedPose(BACK_START_POSE.x(), BACK_START_POSE.y() - 3, true));
+    protected static final double BACK_SHOT_RPM = SweepShotConfig.withDefault(() -> aimedRPM(BACK_SHOT_POSE, true));
 
     @Override protected Pose getStartPose() { return BACK_START_POSE; }
     @Override protected Pose getFirstShotPose() { return BACK_SHOT_POSE; }

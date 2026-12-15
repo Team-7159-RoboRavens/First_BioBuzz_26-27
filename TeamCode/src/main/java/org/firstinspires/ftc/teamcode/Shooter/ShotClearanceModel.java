@@ -170,12 +170,15 @@ public class ShotClearanceModel {
         setFrame(x, y, vx, vy, red);
         double guessYaw = Math.atan2(Math.sin(yawGuess) * sy, Math.cos(yawGuess) * sx);
         shots = 0;
+        // check() and other solves fly in other frames since: hard() must not reuse their last flight
+        lastFlownRpm = Double.NaN;
 
         // Heading is searched in YAW_UNIT_DEG steps from the plain aim
         double yawUnit = Math.toRadians(YAW_UNIT_DEG);
         boolean warm = haveLast && lastRed == red && lastSide == plusSide;
         double startRpm = warm ? rpmGuess + lastRpmOffset : rpmGuess;
         if (HEADING_FIRST && centerAim(startRpm, warm ? 1 : rpmSearch)) {
+            hitChanceShift();
             simplex[0][0] = hfRpm;
             simplex[0][1] = (hfYaw - guessYaw) / yawUnit;
         } else if (warm) {
@@ -529,6 +532,60 @@ public class ShotClearanceModel {
             }
         }
         return true;
+    }
+
+    // HitChanceAim on: moves centerAim's answer (hfRpm / hfYaw) by the saved shift for this spot, unless that leaves
+    // less than HitChanceAim.MIN_GAP to the rim (moving shots can)
+    private static final double[] shift = new double[2];
+    private static void hitChanceShift() {
+        if (!HitChanceAim.isOn()) {
+            return;
+        }
+        double du = px - HIVE_X, dv = py - rimMiddleY();
+        HitChanceAim.lookup(Math.hypot(du, dv), Math.toDegrees(Math.atan2(Math.abs(du), Math.abs(dv))), shift);
+        if (shift[0] == 0 && shift[1] == 0) {
+            return;
+        }
+        double rpm = hfRpm + shift[0];
+        double yaw = hfYaw + (du >= 0 ? 1 : -1) * Math.toRadians(shift[1]);
+        if (hard(rpm, yaw) >= HitChanceAim.MIN_GAP) {
+            hfRpm = rpm;
+            hfYaw = yaw;
+        }
+    }
+
+    // Middle of the rim along y (mirrored frame): its depth is tilted, so taken halfway between the lip and the peak
+    static double rimMiddleY() {
+        double lip = 1e9, peak = -1e9;
+        for (double v : OPENING_V) {
+            lip = Math.min(lip, v);
+            peak = Math.max(peak, v);
+        }
+        double tilt = Math.toRadians(CELL_TILT_DEG);
+        return (RIM_FRONT + RIM_BACK) / 2 * Math.cos(tilt) - (lip + peak) / 2 * Math.sin(tilt);
+    }
+
+    // PC only (HitChanceAim's table): share of the scatter samples z (rows of normal draws: launch angle, speed,
+    // heading, RPM) that go in when shot standing from (x, y) at this RPM and field heading. Sd's in deg, fraction,
+    // radians, RPM
+    static double hitChance(double x, double y, double rpm, double yaw, double[][] z, double sdAng, double sdSpd,
+                            double sdYaw, double sdRpm) {
+        double sy = y >= 72 ? 1 : -1;
+        setFrame(x, y, 0, 0, false);
+        double mirrored = Math.atan2(Math.sin(yaw) * sy, Math.cos(yaw));
+        int in = 0;
+        for (double[] e : z) {
+            double launch = Math.toRadians(LAUNCH_ANGLE_DEG + e[0] * sdAng);
+            launchSin = Math.sin(launch);
+            launchCos = Math.cos(launch);
+            if (fly((rpm + e[3] * sdRpm) * (1 + e[1] * sdSpd), mirrored + e[2] * sdYaw, false) > 0) {
+                in++;
+            }
+        }
+        setFrame(x, y, 0, 0, false);
+        // hard() must not take the last flight for one of its own
+        lastFlownRpm = Double.NaN;
+        return (double) in / z.length;
     }
 
     // Degrees the shooter is off straight in front of the CELL (mirrored frame, flat)

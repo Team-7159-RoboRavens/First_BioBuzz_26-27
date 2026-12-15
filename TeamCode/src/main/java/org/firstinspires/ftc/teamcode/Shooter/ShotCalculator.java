@@ -415,6 +415,18 @@ public class ShotCalculator {
     }
 
     private static void fillModelTable() {
+        // Settings it is built for: if SweepShotConfig switches them while this runs, the result is thrown away
+        String madeFor = fingerprint();
+        // The table is the model's own aim, without HitChanceAim's shift
+        HitChanceAim.paused = true;
+        try {
+            fillModelTableRows(madeFor);
+        } finally {
+            HitChanceAim.paused = false;
+        }
+    }
+
+    private static void fillModelTableRows(String madeFor) {
         double[] dists = MODEL_TABLE_DISTANCES;
         double[] angles = MODEL_TABLE_ANGLES;
         double[][][][] table = new double[angles.length][2][dists.length][2];
@@ -439,7 +451,15 @@ public class ShotCalculator {
             }
         }
         ShotClearanceModel.forget();
-        modelTable = table;
+        if (madeFor.equals(fingerprint())) {
+            modelTable = table;
+        }
+    }
+
+    // Drops the table in use (SweepShotConfig.apply switched the settings). loadOrBuildModelTable() makes a new one
+    public static void forgetModelTable() {
+        modelTable = null;
+        tableFromFile = false;
     }
 
     public static boolean isModelTableBuilt() {
@@ -462,9 +482,15 @@ public class ShotCalculator {
     // At init: uses the table made on the PC if it was made with these exact settings (instant), otherwise builds it
     // in the background like buildModelTableInBackground()
     public static void loadOrBuildModelTable() {
-        double[][][][] saved = ModelRpmTableData.TABLE;
-        boolean match = saved != null && saved.length == MODEL_TABLE_ANGLES.length
-                && fingerprint().equals(ModelRpmTableData.FINGERPRINT);
+        // One saved table per SweepShotConfig choice, the one made with the settings in use
+        String now = fingerprint();
+        double[][][][] saved = null;
+        if (now.equals(ModelRpmTableData.FINGERPRINT)) {
+            saved = ModelRpmTableData.TABLE;
+        } else if (now.equals(ModelRpmTableDataSweep.FINGERPRINT)) {
+            saved = ModelRpmTableDataSweep.TABLE;
+        }
+        boolean match = saved != null && saved.length == MODEL_TABLE_ANGLES.length;
         savedTableStale = !match;
         if (match) {
             modelTable = saved;

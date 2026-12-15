@@ -4,6 +4,7 @@ import com.pedropathing.math.Pose;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 
 import org.firstinspires.ftc.robotcore.external.Telemetry;
+import org.firstinspires.ftc.teamcode.Shooter.SweepShotConfig;
 import org.firstinspires.ftc.teamcode.Autonomous.CornerParkBase;
 import org.firstinspires.ftc.teamcode.Autonomous.SimpleParkBase;
 import org.firstinspires.ftc.teamcode.Autonomous.ThreeCycleBlueBase;
@@ -14,13 +15,15 @@ import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 
 // WorkingBotButtonMap plus (Cayden teleop only):
 // g1 dpad up / down / left / right = drive to the flower on that wall (driver's view from behind the park wall), the
-//   flower lowers just before the spot in front of it, then in, one shake, intake on until the driver moves.
+//   flower lowers just before the spot in front of it, then on in without stopping, one shake, intake on until the
+//   driver moves.
 // g1 dpad up-left / up-right = drive to the auto volley 1 spot on that side, down-left / down-right = the closest
 //   good shoot spot on that side. Then aims and auto shoots like RT held until the driver moves.
-// g1 left bumper = drive to the same spot mirrored across the HIVE's tipping axis (y = 72), around the HIVE.
-// Any g1 stick, trigger or right bumper ends a dpad / left bumper drive, a new press replaces it.
-// g1 left stick button = intake in. g1 x does nothing (right bumper always turns the intake or the back, whichever is
-//   closer).
+// g1 a = drive to the same spot mirrored across the HIVE's tipping axis (y = 72). Drives go under the HIVE's middle
+//   (UNDER_HIVE) or round it, whichever is faster.
+// Any g1 stick, trigger or right bumper ends a dpad / a drive, a new press replaces it.
+// g1 left bumper or left stick button = intake in (no flower turn in this teleop). g1 x does nothing (right bumper
+//   always turns the intake or the back, whichever is closer: a fast turn that stops a little short, see RB_).
 // Driving by hand brakes for the field walls (not the HIVE), and turning by hand next to a wall pushes off it just
 // enough for the corners to clear, then back. See the wall braking settings
 public class CaydenButtonMap extends WorkingBotButtonMap {
@@ -34,8 +37,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double BRAKE_LINEAR_STRAFE = 0.087;
     public static double BRAKE_QUADRATIC_FORWARD = 0.00147;
     public static double BRAKE_QUADRATIC_STRAFE = 0.00138;
-    // Power per in/s the robot is slower than the speed it should have (negative = brakes when too fast)
+    // Power per in/s the robot is slower than the speed it should have, and per in/s faster (brakes with reverse
+    // power). 2026-12-14 trial: with 0.01 both ways it still pushed forward while it should brake, so it overshot
+    // 2026-12-14 (driver: brake harder): 0.03 -> 0.06, full reverse once ~17 in/s too fast
     public static double DRIVE_SPEED_KP = 0.01;
+    public static double DRIVE_BRAKE_KP = 0.06;
+    // Drives plan to stop in this share of the coast stopping distance (reverse power brakes harder than coasting),
+    // so they stay fast for longer. 1 = coast distance. Raise it if drives overshoot the end
+    public static double DRIVE_BRAKE_SCALE = 0.7;
+    // Loop and reading delay, seconds of travel taken off the stopping distance
+    public static double DRIVE_LATENCY = 0.05;
     // Drives toward the point this far ahead on the path, inches
     public static double DRIVE_LOOKAHEAD = 8;
     // Last inches to the end: power per inch off and per in/s, and the least power that still moves it
@@ -47,12 +58,25 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double DRIVE_END_TOLERANCE = 1.0;
     public static double DRIVE_END_SPEED = 4;
     public static double DRIVE_END_HEADING_DEG = 4;
-    // Paths at least this long turn to drive front or back first, then turn to the end heading from this share
-    // of the path on (same as the autos' FACE_TRAVEL_MIN_LENGTH / TURN_OUT_START)
+    // True = paths at least this long turn to drive front or back first, then turn to the end heading from this
+    // share of the path on (like the autos). 2026-12-14 trial: around the HIVE the travel heading kept moving (one
+    // drive spun 260 deg and back), and the late turn out took all the power so it couldn't brake and overshot.
+    // False = turns to the end heading spread over the whole drive
+    public static boolean FACE_TRAVEL = false;
     public static double FACE_TRAVEL_MIN_LENGTH = 30;
     public static double TURN_OUT_START = 0.7;
     // Turn tolerance on the way, degrees
     public static double DRIVE_TURN_TOLERANCE_DEG = 1;
+    // Turn on the way: done turning this many inches before the end, the time left counted at the speed now (at
+    // least DRIVE_TURN_REF_SPEED in/s), turning at least DRIVE_TURN_MIN_DPS while far off. Slows to stop at
+    // DRIVE_TURN_DECEL_DPS2 (or AIM_RATE_PER_DEG close in), at most DRIVE_TURN_MAX_DPS
+    public static double DRIVE_TURN_DONE_BEFORE = 4;
+    public static double DRIVE_TURN_REF_SPEED = 30;
+    public static double DRIVE_TURN_MIN_DPS = 30;
+    public static double DRIVE_TURN_DECEL_DPS2 = 250;
+    public static double DRIVE_TURN_MAX_DPS = 270;
+    // Most turn power while more than DRIVE_SETTLE_DISTANCE from the end, so the drive keeps power to brake
+    public static double DRIVE_TURN_MAX_POWER = 0.5;
     // A path gives up after this many seconds plus its length / this speed
     public static double DRIVE_TIMEOUT_BASE = 1.5;
     public static double DRIVE_TIMEOUT_SPEED = 25;
@@ -64,6 +88,19 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // spot is this close to a wall (robot corner 13.6 in from the center), then at the mirrored heading
     public static double MIRROR_MIN_DISTANCE = 4;
     public static double MIRROR_FREE_HEADING_MARGIN = 14;
+
+    // ---------------- Tuning: right bumper turn (intake or back toward the drive direction) ----------------
+    // 2026-12-14 log: the aim controller turned at full power (drive cut to 0, 27 -> 2 in/s) and only eased off by a
+    // little when too fast, so it coasted 15-30 deg past. Now: this much turn power (the drive keeps the rest), cut
+    // to 0 once the coast at the measured rate would get within RB_UNDERSHOOT_DEG. The heading doesn't need to be exact
+    public static double RB_TURN_POWER = 0.8;
+    // Coast deceleration with no turn power (log: 640-750 deg/s^2 from 140-190 deg/s, lower = stops earlier), the
+    // loop and reading delay, and how far short it aims to stop
+    public static double RB_COAST_DECEL_DPS2 = 550;
+    public static double RB_LATENCY = 0.06;
+    public static double RB_UNDERSHOOT_DEG = 5;
+    // Only starts a turn (again) when the drive direction is this far off, so it doesn't fix small leftovers
+    public static double RB_START_DEG = 15;
 
     // ---------------- Tuning: keeping clear of the HIVE ----------------
     // HIVE frame from the field CAD (feet included), Pedro inches
@@ -79,16 +116,28 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double ROUTE_ACCEL = 100;
     public static double ROUTE_DECEL = 150;
     public static double ROUTE_WALL_MARGIN = 14;
+    // Passage under the HIVE: paths may go under it with the robot center between these x (any y, any heading).
+    // 2026-12-14 logs: the driver drove under it 13 times with the center at x 60-87, so only its two ends are
+    // kept clear. A drive that starts in a kept clear part goes straight out of it (into the passage or out from
+    // the HIVE, whichever is faster). False = drives around the whole HIVE
+    public static boolean UNDER_HIVE = true;
+    public static double UNDER_HIVE_MIN_X = 62, UNDER_HIVE_MAX_X = 82;
 
     // ---------------- Tuning: flower pickup ----------------
     // Spot in front of the flower, straight behind the pickup pose. At 6 in the lowered intake is about 6 in short of
     // the flower (same as the autos' FLOWER3_APPROACH_DISTANCE)
     public static double FLOWER_APPROACH_DISTANCE = 6;
     // Lowers this many seconds before it gets to that spot (0.4 s to come down plus a loop), and only once the heading
-    // is this close to facing the flower. At the spot it waits for the rest of that time before driving in
+    // is this close to facing the flower. It drives through that spot and on into the flower without stopping
+    // (2026-12-14: was a stop there, then a new drive in); it only slows to stop there if the flower would not be
+    // down in time
     public static double FLOWER_LOWER_TIME = 0.45;
     public static double FLOWER_LOWER_MAX_HEADING_DEG = 20;
-    // Driving in: the pickup pose is at the flower, so stopping against it short of the end counts as there
+    // The path comes in straight along the flower's heading from this far behind that spot, so the corner before it
+    // is cut before the intake gets there
+    public static double FLOWER_LEAD_IN = 6;
+    // Driving in (from that spot on): the pickup pose is at the flower, so stopping against it short of the end counts
+    // as there
     public static double FLOWER_IN_TIMEOUT = 2.0;
     public static double STALL_DISTANCE = 2.5;
     public static double STALL_SPEED = 2;
@@ -158,7 +207,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double WALL_HUG_RELEASE = 0.3;
     public static double WALL_HUG_TIMEOUT = 1.5;
 
-    private enum Mode { NONE, TO_FLOWER, FLOWER_LOWER_WAIT, FLOWER_IN, FLOWER_SHAKE, FLOWER_HOLD, TO_SHOOT, SHOOT_HOLD,
+    private enum Mode { NONE, TO_FLOWER, FLOWER_IN, FLOWER_SHAKE, FLOWER_HOLD, TO_SHOOT, SHOOT_HOLD,
         TO_MIRROR, TO_CORNER, CORNER_IN, CORNER_PUSH }
     private Mode mode = Mode.NONE;
     private String lastResult = "";
@@ -183,6 +232,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private boolean faceTravel, backLeads;
     private double pathStart, pathTimeout;
     private double maxPower = DRIVE_MAX_POWER;
+    // Must be able to stop with this much path left (NaN = only at the end), and done turning this much before the end
+    private double holdAt = Double.NaN;
+    private double turnDoneAt = DRIVE_TURN_DONE_BEFORE;
     // No end heading: holds this one once it gets there (NaN = not yet)
     private boolean freeEnd;
     private double heldHeading = Double.NaN;
@@ -190,13 +242,14 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private double[] pathCap;
     // Aiming and shooting on the last part of a shoot drive
     private boolean shootAiming = false;
-    private boolean lbLast = false;
+    private boolean aLast = false;
     // This loop's distance left on the path and whether it got there
     private double remaining;
     private Pose target;
     private double targetRPM = Double.NaN;
     // Flower: lowered at this time (NaN = not yet), shake center and step
     private double flowerLoweredAt = Double.NaN;
+    private double flowerInStart;
     private double shakeX, shakeY, shakeHeading, shakeStepStart;
     private int shakeStep;
     private double flowerTailUntil = Double.NEGATIVE_INFINITY;
@@ -223,6 +276,30 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private final boolean[] hugActive = new boolean[4];
     private final double[] hugGap = new double[4];
     private final double[] hugLastPush = new double[4];
+
+    // Shoots with the RPM sweep fit (SweepShotConfig, 2026-12-14). False = the older settings like the other teleops.
+    // Only changed here in code
+    public static final boolean USE_SWEEP_SHOT_CONFIG = true;
+
+    @Override
+    protected boolean useSweepShotConfig() {
+        return USE_SWEEP_SHOT_CONFIG;
+    }
+
+    // Slow final aim to a tighter tolerance (WorkingBotButtonMap.FINE_AIM_*) and no pauses in the rest of a volley
+    // (AutoShootCheck.VOLLEY_NEEDED_GAP), 2026-12-14
+    public static final boolean USE_FINE_AIM = true;
+    public static final boolean USE_VOLLEY_FEED = true;
+
+    @Override
+    protected boolean useFineAim() {
+        return USE_FINE_AIM;
+    }
+
+    @Override
+    protected boolean useVolleyFeed() {
+        return USE_VOLLEY_FEED;
+    }
 
     public CaydenButtonMap(OpMode op, Robot r, boolean red) {
         super(op, r, red);
@@ -253,15 +330,21 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         return s > 0 ? 3 : 2;
     }
 
+    // g1 left bumper is the intake here, not the flower turn
+    @Override
+    protected boolean flowerTurnEnabled() {
+        return false;
+    }
+
     // ---------------- Dpad drives ----------------
 
     @Override
     protected boolean updateAutoDrive(KalmanPositionFilter.FieldPosition position, boolean fieldPoseKnown,
                                       double[] out) {
         double now = System.nanoTime() / 1e9;
-        boolean lb = g1.left_bumper;
-        boolean lbPressed = lb && !lbLast;
-        lbLast = lb;
+        boolean a = g1.a;
+        boolean aPressed = a && !aLast;
+        aLast = a;
         if (driverInput()) {
             // The driver takes over. At a flower the intake keeps going a moment and the flower stays down
             if (isFlowerMode()) {
@@ -274,7 +357,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             readDpad(now, false, position);
         } else {
             readDpad(now, fieldPoseKnown, position);
-            if (lbPressed && fieldPoseKnown) {
+            if (aPressed && fieldPoseKnown) {
                 startMirror(position.xInches, position.yInches, position.headingRadians, now);
             }
         }
@@ -296,45 +379,37 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double speed = Math.hypot(getVelX(), getVelY());
         switch (mode) {
             case TO_FLOWER: {
-                boolean there = followPath(x, y, h, out);
+                // Path left to the spot in front of the flower
+                double toSpot = remaining - FLOWER_APPROACH_DISTANCE;
                 double headingOff = Math.abs(Math.IEEEremainder(endHeading - h, 2 * Math.PI));
                 // Lower just before the spot, once it faces the flower
-                if (Double.isNaN(flowerLoweredAt) && remaining <= Math.max(1, speed * FLOWER_LOWER_TIME)
+                if (Double.isNaN(flowerLoweredAt) && toSpot <= Math.max(1, speed * FLOWER_LOWER_TIME)
                         && headingOff <= Math.toRadians(FLOWER_LOWER_MAX_HEADING_DEG)) {
                     flowerLoweredAt = now;
                 }
+                // Not down by the time it gets to the spot: slows to stop there
+                boolean ready = !Double.isNaN(flowerLoweredAt)
+                        && now - flowerLoweredAt + Math.max(0, toSpot) / Math.max(5, speed) >= FLOWER_LOWER_TIME;
+                holdAt = ready ? Double.NaN : FLOWER_APPROACH_DISTANCE;
+                boolean there = followPath(x, y, h, out);
                 if (there) {
-                    if (Double.isNaN(flowerLoweredAt)) {
-                        flowerLoweredAt = now;
-                    }
-                    mode = Mode.FLOWER_LOWER_WAIT;
+                    startShake(x, y, now);
+                } else if (ready && remaining <= FLOWER_APPROACH_DISTANCE + 0.5) {
+                    // Past the spot: intake on, on into the flower on the same path
+                    flowerInStart = now;
+                    mode = Mode.FLOWER_IN;
                 } else if (timedOut(now)) {
                     stop("timed out on the way to the flower");
                 }
                 break;
             }
-            case FLOWER_LOWER_WAIT:
-                // Holds the spot until the flower is all the way down
-                followPath(x, y, h, out);
-                if (now - flowerLoweredAt >= FLOWER_LOWER_TIME) {
-                    startPath(x, y, h, new double[][]{{x, y}, {target.x(), target.y()}}, target.heading(), now);
-                    faceTravel = false;
-                    pathTimeout = FLOWER_IN_TIMEOUT;
-                    mode = Mode.FLOWER_IN;
-                }
-                break;
             case FLOWER_IN: {
                 boolean there = followPath(x, y, h, out);
-                double t = now - pathStart;
+                double t = now - flowerInStart;
                 boolean stalled = t > STALL_MIN_TIME && Math.hypot(target.x() - x, target.y() - y) < STALL_DISTANCE
                         && speed < STALL_SPEED;
-                if (there || stalled || timedOut(now)) {
-                    shakeX = x;
-                    shakeY = y;
-                    shakeHeading = target.heading();
-                    shakeStep = 0;
-                    shakeStepStart = now;
-                    mode = Mode.FLOWER_SHAKE;
+                if (there || stalled || t > FLOWER_IN_TIMEOUT) {
+                    startShake(x, y, now);
                 }
                 break;
             }
@@ -354,10 +429,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                     shootAiming = true;
                     startNewShootPress();
                 }
-                if (shootAiming) {
-                    // The usual aim turn
-                    out[2] = Double.NaN;
-                }
+                // Keeps the path's turn to the spot's aimed heading until there (the aim's full power turn cut the
+                // drive power, 2026-12-14). Auto shoot already feeds once the moving shot lines up
                 boolean close = Math.hypot(target.x() - x, target.y() - y) < SHOOT_ARRIVE_TOLERANCE
                         && speed < SHOOT_ARRIVE_SPEED;
                 if (there || close || timedOut(now)) {
@@ -429,8 +502,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     }
 
     private boolean isFlowerMode() {
-        return mode == Mode.FLOWER_LOWER_WAIT || mode == Mode.FLOWER_IN || mode == Mode.FLOWER_SHAKE
-                || mode == Mode.FLOWER_HOLD;
+        return mode == Mode.FLOWER_IN || mode == Mode.FLOWER_SHAKE || mode == Mode.FLOWER_HOLD;
+    }
+
+    private void startShake(double x, double y, double now) {
+        shakeX = x;
+        shakeY = y;
+        shakeHeading = target.heading();
+        shakeStep = 0;
+        shakeStepStart = now;
+        mode = Mode.FLOWER_SHAKE;
     }
 
     private boolean timedOut(double now) {
@@ -487,10 +568,17 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         }
     }
 
+    // To the lead-in spot behind the flower, then straight in through the spot in front of it to the flower
     private void startFlower(double x, double y, double h, Pose flower, double now) {
         target = flower;
-        Pose approach = behind(flower, FLOWER_APPROACH_DISTANCE);
-        startPath(x, y, h, planPath(x, y, approach.x(), approach.y()), flower.heading(), now);
+        Pose leadIn = behind(flower, FLOWER_APPROACH_DISTANCE + FLOWER_LEAD_IN);
+        double[][] toLeadIn = planPath(x, y, leadIn.x(), leadIn.y());
+        double[][] points = java.util.Arrays.copyOf(toLeadIn, toLeadIn.length + 1);
+        points[toLeadIn.length] = new double[]{flower.x(), flower.y()};
+        startPath(x, y, h, points, flower.heading(), now);
+        // Lined up by the spot in front of the flower
+        turnDoneAt = FLOWER_APPROACH_DISTANCE + DRIVE_TURN_DONE_BEFORE;
+        pathTimeout += FLOWER_IN_TIMEOUT;
         flowerLoweredAt = Double.NaN;
         mode = Mode.TO_FLOWER;
         lastResult = String.format(java.util.Locale.US, "to the flower at (%.0f, %.0f)", flower.x(), flower.y());
@@ -504,9 +592,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         lastResult = String.format(java.util.Locale.US, "to shoot from (%.0f, %.0f)", spot.x(), spot.y());
     }
 
-    // Same spot across the HIVE's tipping axis (y = 72), around the HIVE. Heading free unless near a wall
+    // Same spot across the HIVE's tipping axis (y = 72), under or around the HIVE. Heading free unless near a wall
     private void startMirror(double x, double y, double h, double now) {
-        double[] s = pushOut(x, y);
+        double[] s = inBlocked(x, y) ? pushOut(x, y) : new double[]{x, y};
         double tx = s[0], ty = 144 - s[1];
         if (Math.hypot(tx - x, ty - y) < MIRROR_MIN_DISTANCE) {
             stop("mirror: already on the middle line");
@@ -592,46 +680,78 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
 
     // ---------------- Paths ----------------
 
-    // Shortest way from start to end around the HIVE (straight if it is clear), as points. The robot center keeps
-    // HIVE_CLEARANCE from the HIVE box, so the way around goes round its corners
+    // Fastest way from start to end past the HIVE (straight if it is clear, under it through the passage, or round
+    // its corners), as points. The robot center keeps HIVE_CLEARANCE from the HIVE box outside the passage
     private double[][] planPath(double sx, double sy, double ex, double ey) {
-        double ex0 = ex, ey0 = ey;
-        java.util.List<double[]> start = new java.util.ArrayList<>();
-        start.add(new double[]{sx, sy});
-        double[] s = pushOut(sx, sy);
-        if (s[0] != sx || s[1] != sy) {
-            // Starts too close: straight out first
-            start.add(s);
-        }
+        double[] first = {sx, sy};
         double[][] hull = hiveRing(HIVE_CLEARANCE);
         // An end too close: to straight out from it, then in
-        double[] e = pushOut(ex, ey);
-        boolean endOut = e[0] != ex || e[1] != ey;
-        if (!crosses(s[0], s[1], e[0], e[1], hull)) {
-            start.add(e);
-            if (endOut) start.add(new double[]{ex, ey});
-            return start.toArray(new double[0][]);
+        boolean endOut = inBlocked(ex, ey);
+        double[] end = endOut ? pushOut(ex, ey) : new double[]{ex, ey};
+        // A start in a kept clear part: straight out of it first, out from the HIVE, or if it is under the HIVE's end
+        // also sideways into the passage
+        java.util.List<double[]> outs = new java.util.ArrayList<>();
+        if (inBlocked(sx, sy)) {
+            outs.add(pushOut(sx, sy));
+            boolean under = sx >= HIVE_MIN_X && sx <= HIVE_MAX_X && sy >= HIVE_MIN_Y && sy <= HIVE_MAX_Y;
+            if (UNDER_HIVE && under) {
+                double lx = sx < UNDER_HIVE_MIN_X ? UNDER_HIVE_MIN_X + 0.5 : UNDER_HIVE_MAX_X - 0.5;
+                outs.add(new double[]{lx, sy});
+            }
+        } else {
+            outs.add(first);
         }
-        ex = e[0];
-        ey = e[1];
-        // Ways around: round corners out at each HIVE_ROUTE_EXTRA, and sharp square corners. Keeps the one with the
-        // shortest estimated time (counting the slowing down for its corners)
-        double[] end = {ex, ey};
+        double[][] best = null;
+        double bestTime = Double.POSITIVE_INFINITY;
+        for (double[] s : outs) {
+            double[][] route = routeFrom(s, end, hull);
+            java.util.List<double[]> pts = new java.util.ArrayList<>();
+            if (s != first) pts.add(s);
+            java.util.Collections.addAll(pts, route);
+            double[][] cand = pts.toArray(new double[0][]);
+            double t = estimateTime(first, cand);
+            if (t < bestTime) {
+                bestTime = t;
+                best = cand;
+            }
+        }
+        java.util.List<double[]> path = new java.util.ArrayList<>();
+        path.add(first);
+        java.util.Collections.addAll(path, best);
+        if (endOut) path.add(new double[]{ex, ey});
+        return path.toArray(new double[0][]);
+    }
+
+    // Points after s to end: end alone if the straight line is clear, otherwise the fastest way through the passage
+    // nodes and the corner points (round corners out at each HIVE_ROUTE_EXTRA, and sharp square corners)
+    private double[][] routeFrom(double[] s, double[] end, double[][] hull) {
+        if (!blocked(s[0], s[1], end[0], end[1], hull)) {
+            return new double[][]{end};
+        }
         double[][] bestRoute = null;
         double bestTime = Double.POSITIVE_INFINITY;
         double half = Math.PI / 4 / cornerSteps();
         double lo = SimpleParkBase.WALL_INSET + ROUTE_WALL_MARGIN, hi = 144 - lo;
+        // Passage ends, just outside the kept clear ring below and above the HIVE
+        double out = HIVE_CLEARANCE / Math.cos(half) + 0.3;
+        double mid = (UNDER_HIVE_MIN_X + UNDER_HIVE_MAX_X) / 2;
+        double[][] passage = !UNDER_HIVE ? new double[0][] : new double[][]{
+                {UNDER_HIVE_MIN_X, HIVE_MIN_Y - out}, {mid, HIVE_MIN_Y - out}, {UNDER_HIVE_MAX_X, HIVE_MIN_Y - out},
+                {UNDER_HIVE_MIN_X, HIVE_MAX_Y + out}, {mid, HIVE_MAX_Y + out}, {UNDER_HIVE_MAX_X, HIVE_MAX_Y + out}};
         for (int k = 0; k <= HIVE_ROUTE_EXTRA.length; k++) {
             double[][] ring;
             if (k < HIVE_ROUTE_EXTRA.length) {
                 // Chords between these points stay clear of the hull
-                ring = hiveRing(HIVE_CLEARANCE / Math.cos(half) + 0.3 + HIVE_ROUTE_EXTRA[k]);
+                ring = hiveRing(out + HIVE_ROUTE_EXTRA[k]);
             } else {
                 double m = HIVE_CLEARANCE + 0.3;
                 ring = new double[][]{{HIVE_MAX_X + m, HIVE_MIN_Y - m}, {HIVE_MAX_X + m, HIVE_MAX_Y + m},
                         {HIVE_MIN_X - m, HIVE_MAX_Y + m}, {HIVE_MIN_X - m, HIVE_MIN_Y - m}};
             }
-            double[][] route = routeAround(s, end, ring, hull, lo, hi);
+            double[][] nodes = new double[ring.length + passage.length][];
+            System.arraycopy(ring, 0, nodes, 0, ring.length);
+            System.arraycopy(passage, 0, nodes, ring.length, passage.length);
+            double[][] route = routeAround(s, end, nodes, hull, lo, hi);
             if (route == null) continue;
             double t = estimateTime(s, route);
             if (t < bestTime) {
@@ -639,12 +759,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 bestRoute = route;
             }
         }
-        if (bestRoute == null) {
-            bestRoute = new double[][]{end};
-        }
-        java.util.Collections.addAll(start, bestRoute);
-        if (endOut) start.add(new double[]{ex0, ey0});
-        return start.toArray(new double[0][]);
+        return bestRoute != null ? bestRoute : new double[][]{end};
     }
 
     // Shortest way from s to end through the ring points (ring points past lo..hi are left out), the points after s.
@@ -676,7 +791,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             for (int v = 0; v < n; v++) {
                 if (done[v]) continue;
                 double d = best[u] + Math.hypot(nodes[v][0] - nodes[u][0], nodes[v][1] - nodes[u][1]);
-                if (d < best[v] && !crosses(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], hull)) {
+                if (d < best[v] && !blocked(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], hull)) {
                     best[v] = d;
                     prev[v] = u;
                 }
@@ -780,9 +895,40 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         return new double[]{cx + dx / d * out, cy + dy / d * out};
     }
 
-    // True if the segment goes through the inside of the convex counterclockwise polygon (touching it is fine)
-    private static boolean crosses(double x0, double y0, double x1, double y1, double[][] poly) {
+    // True if the segment goes through a kept clear part of the HIVE ring: the whole ring, or with UNDER_HIVE only
+    // its parts left and right of the passage
+    private static boolean blocked(double x0, double y0, double x1, double y1, double[][] hull) {
+        if (!UNDER_HIVE) {
+            return crosses(x0, y0, x1, y1, hull, 0);
+        }
+        return crosses(x0, y0, x1, y1, hull, -1) || crosses(x0, y0, x1, y1, hull, 1);
+    }
+
+    // True if the robot center here is in a kept clear part (closer than HIVE_CLEARANCE to the HIVE box, outside the
+    // passage)
+    private boolean inBlocked(double x, double y) {
+        double[] p = pushOut(x, y);
+        boolean close = p[0] != x || p[1] != y;
+        return close && !(UNDER_HIVE && x >= UNDER_HIVE_MIN_X && x <= UNDER_HIVE_MAX_X);
+    }
+
+    // True if the segment goes through the inside of the convex counterclockwise polygon (touching it is fine).
+    // side -1 / 1: only the polygon's part left of UNDER_HIVE_MIN_X / right of UNDER_HIVE_MAX_X, 0: all of it
+    private static boolean crosses(double x0, double y0, double x1, double y1, double[][] poly, int side) {
         double t0 = 0, t1 = 1, dx = x1 - x0, dy = y1 - y0;
+        if (side != 0) {
+            // Inside the half plane while num + den t < 0
+            double num = side < 0 ? x0 - UNDER_HIVE_MIN_X + 1e-6 : UNDER_HIVE_MAX_X - x0 + 1e-6;
+            double den = side < 0 ? dx : -dx;
+            if (Math.abs(den) < 1e-12) {
+                if (num >= 0) return false;
+            } else {
+                double t = -num / den;
+                if (den < 0) t0 = Math.max(t0, t);
+                else t1 = Math.min(t1, t);
+                if (t0 > t1) return false;
+            }
+        }
         int n = poly.length;
         for (int i = 0; i < n; i++) {
             double ax = poly[i][0], ay = poly[i][1];
@@ -818,6 +964,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         }
         pathStart = now;
         pathTimeout = DRIVE_TIMEOUT_BASE + pathLength / DRIVE_TIMEOUT_SPEED;
+        holdAt = Double.NaN;
+        turnDoneAt = DRIVE_TURN_DONE_BEFORE;
         maxPower = DRIVE_MAX_POWER;
         // NaN heading = any end heading
         freeEnd = Double.isNaN(heading);
@@ -825,7 +973,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         // Speed at each corner point
         pathCap = cornerCaps(points);
         // Long paths drive front or back first, whichever turns less at the two ends (like the autos' faceTravel)
-        faceTravel = pathLength >= FACE_TRAVEL_MIN_LENGTH && points.length >= 2;
+        faceTravel = FACE_TRAVEL && pathLength >= FACE_TRAVEL_MIN_LENGTH && points.length >= 2;
         backLeads = false;
         if (faceTravel) {
             int last = points.length - 1;
@@ -905,18 +1053,26 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             }
             dx /= d;
             dy /= d;
-            // As fast as it can still stop from at the end
-            double v = Math.min(stopSpeed(dx, dy, h, remaining, 0), speedPerPower(dx, dy, h) * maxPower);
+            // As fast as it can still stop from at the end, after the loop delay
+            double vAlong = vx * dx + vy * dy;
+            double late = Math.max(0, vAlong) * DRIVE_LATENCY;
+            double v = Math.min(driveStopSpeed(dx, dy, h, remaining - late, 0), speedPerPower(dx, dy, h) * maxPower);
+            // A stop on the way (holdAt path inches left)
+            if (!Double.isNaN(holdAt) && remaining > holdAt - 0.5) {
+                v = Math.min(v, driveStopSpeed(dx, dy, h, remaining - holdAt - late, 0));
+            }
             // Slow enough for the corners ahead (about v^2 = corner^2 + stopping speed^2)
             double along = Math.hypot(path[segment + 1][0] - qx, path[segment + 1][1] - qy);
             for (int j = segment + 1; j < last && along < 120; j++) {
                 if (!Double.isInfinite(pathCap[j])) {
-                    double brake = stopSpeed(dx, dy, h, along, 0);
+                    double brake = driveStopSpeed(dx, dy, h, along - late, 0);
                     v = Math.min(v, Math.sqrt(pathCap[j] * pathCap[j] + brake * brake));
                 }
                 along += Math.hypot(path[j + 1][0] - path[j][0], path[j + 1][1] - path[j][1]);
             }
-            double power = v / speedPerPower(dx, dy, h) + DRIVE_SPEED_KP * (v - (vx * dx + vy * dy));
+            // Too fast: brakes harder than the zero power stop it was planned with
+            double kp = vAlong > v ? DRIVE_BRAKE_KP : DRIVE_SPEED_KP;
+            double power = v / speedPerPower(dx, dy, h) + kp * (v - vAlong);
             power = Math.max(-maxPower, Math.min(maxPower, power));
             px = dx * power;
             py = dy * power;
@@ -930,10 +1086,14 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         out[1] = py;
         // Heading: the travel direction (front or back) on long paths until TURN_OUT_START, then the end heading
         // Free end: the travel heading all the way, then holds the heading it has at the end
+        // Otherwise the end heading, the turn spread over the time left
         double want = endHeading;
+        double timeLeft = Math.max(0, remaining - turnDoneAt)
+                / Math.max(DRIVE_TURN_REF_SPEED, Math.hypot(vx, vy));
         if (faceTravel && remaining > DRIVE_SETTLE_DISTANCE
                 && (freeEnd || 1 - remaining / pathLength < TURN_OUT_START)) {
             want = Math.atan2(ly - y, lx - x) + (backLeads ? Math.PI : 0);
+            timeLeft = 0;
         } else if (freeEnd) {
             if (Double.isNaN(heldHeading)) {
                 heldHeading = h;
@@ -941,10 +1101,34 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             want = heldHeading;
         }
         double err = Math.IEEEremainder(want - h, 2 * Math.PI);
-        out[2] = getAimRotationPower(err, 0, Math.toRadians(DRIVE_TURN_TOLERANCE_DEG));
+        out[2] = pathTurnPower(err, timeLeft, endDist < DRIVE_SETTLE_DISTANCE);
         double endErr = freeEnd ? 0 : Math.abs(Math.IEEEremainder(endHeading - h, 2 * Math.PI));
         return endDist < DRIVE_END_TOLERANCE && Math.hypot(vx, vy) < DRIVE_END_SPEED
                 && endErr < Math.toRadians(DRIVE_END_HEADING_DEG);
+    }
+
+    // Clockwise turn power for a path, like the aim's turn profile: the rate it can still stop from, but no faster
+    // than finishing in timeLeft seconds (0 = as fast as it can). Full power only once settling at the end
+    private double pathTurnPower(double err, double timeLeft, boolean settling) {
+        double rate = 0;
+        if (Math.abs(err) >= Math.toRadians(DRIVE_TURN_TOLERANCE_DEG)) {
+            double errDeg = Math.toDegrees(Math.abs(err));
+            double dps = Math.min(DRIVE_TURN_MAX_DPS,
+                    Math.min(Math.sqrt(2 * DRIVE_TURN_DECEL_DPS2 * errDeg), AIM_RATE_PER_DEG * errDeg));
+            if (timeLeft > 0) {
+                dps = Math.min(dps, Math.max(DRIVE_TURN_MIN_DPS, errDeg / timeLeft));
+            }
+            rate = Math.signum(err) * Math.toRadians(dps);
+        }
+        double volts = Math.min(1.6, robot.getShooterVoltageScale());
+        double ccw = TURN_KV * volts * rate + TURN_RATE_KP * (rate - getTurnRate());
+        if (Math.abs(rate) > Math.toRadians(2)) {
+            ccw += Math.signum(rate) * TURN_KS * volts;
+        }
+        double max = settling ? ROTATE_MAX_POWER : Math.min(ROTATE_MAX_POWER, DRIVE_TURN_MAX_POWER);
+        ccw = Math.max(-max, Math.min(max, ccw));
+        // Headings grow counterclockwise and rotation power is clockwise
+        return -ccw;
     }
 
     // One shake: SHAKE_DISTANCE to the robot's right, then back. True once both moves are done
@@ -982,6 +1166,11 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         return Math.max(1, f * f * SPEED_FORWARD + s * s * SPEED_STRAFE);
     }
 
+    // Same for the dpad drives, which brake with reverse power: stops in DRIVE_BRAKE_SCALE of the coast distance
+    private double driveStopSpeed(double dx, double dy, double h, double distance, double latency) {
+        return stopSpeed(dx, dy, h, distance / Math.max(0.2, DRIVE_BRAKE_SCALE), latency);
+    }
+
     // Fastest speed along (dx, dy) that can still stop within distance, from Pedro's braking distance plus latency
     private double stopSpeed(double dx, double dy, double h, double distance, double latency) {
         if (distance <= 0) {
@@ -992,6 +1181,40 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double a = f * f * BRAKE_QUADRATIC_FORWARD + s * s * BRAKE_QUADRATIC_STRAFE;
         double b = f * f * BRAKE_LINEAR_FORWARD + s * s * BRAKE_LINEAR_STRAFE + latency;
         return (-b + Math.sqrt(b * b + 4 * a * distance)) / (2 * a);
+    }
+
+    // ---------------- Right bumper turn ----------------
+
+    private boolean rbTurning = false;
+    private double rbLastCall = Double.NEGATIVE_INFINITY;
+
+    // Fast turn that stops short instead of past: RB_TURN_POWER until the coast at the measured rate would end within
+    // RB_UNDERSHOOT_DEG, then none. A new turn only once it is RB_START_DEG off
+    @Override
+    protected double travelTurnPower(double error) {
+        double now = System.nanoTime() / 1e9;
+        if (now - rbLastCall > 0.15) {
+            // New press (or the stick came back over the drive minimum)
+            rbTurning = false;
+        }
+        rbLastCall = now;
+        double errDeg = Math.toDegrees(Math.abs(error));
+        // Turn rate toward the target, deg/s (headings and getTurnRate are counterclockwise)
+        double toward = Math.max(0, Math.toDegrees(getTurnRate()) * Math.signum(error));
+        double coast = toward * RB_LATENCY + toward * toward / (2 * Math.max(1, RB_COAST_DECEL_DPS2));
+        if (!rbTurning && errDeg > RB_START_DEG) {
+            rbTurning = true;
+        }
+        if (rbTurning && errDeg <= coast + RB_UNDERSHOOT_DEG) {
+            rbTurning = false;
+        }
+        // Clockwise power
+        return rbTurning ? -Math.signum(error) * RB_TURN_POWER : 0;
+    }
+
+    @Override
+    public String getDriveMode() {
+        return mode != Mode.NONE ? "auto:" + mode.name().toLowerCase(java.util.Locale.US) : super.getDriveMode();
     }
 
     // ---------------- Aim, RPM, intake and flower ----------------
@@ -1023,8 +1246,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 vals[1] = INTAKE_POWER;
             }
         }
-        // g1 left stick button: intake in (g2 a still wins)
-        if (g1.left_stick_button && !g2.a && vals[1] < INTAKE_POWER) {
+        // g1 left bumper or left stick button: intake in (g2 a still wins)
+        if ((g1.left_bumper || g1.left_stick_button) && !g2.a && vals[1] < INTAKE_POWER) {
             vals[1] = INTAKE_POWER;
         }
         boolean down = vals[3] == 1;
@@ -1146,12 +1369,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double ny = clampAxis(py, wallCap[2], wallCap[3]);
         boolean xCut = Math.abs(nx) < Math.abs(px) - 1e-9 && nx * px >= 0;
         boolean yCut = Math.abs(ny) < Math.abs(py) - 1e-9 && ny * py >= 0;
-        // The other direction gets the power the braked one gave up, unless that one is limited too
+        // The other direction gets some of the power the braked one gave up, unless that one is limited too. The
+        // share is the stick's power (0 to 1), so a light push slides along the wall about as slow as the stick asks
+        double share = Math.min(1, mag);
         if (xCut && ny == py && Math.abs(py) > 0.05) {
-            double scaled = Math.signum(py) * Math.max(Math.abs(py), Math.sqrt(Math.max(0, mag * mag - nx * nx)));
+            double full = Math.sqrt(Math.max(0, mag * mag - nx * nx));
+            double scaled = Math.signum(py) * Math.max(Math.abs(py), Math.abs(py) + share * (full - Math.abs(py)));
             ny = clampAxis(scaled, wallCap[2], wallCap[3]);
         } else if (yCut && nx == px && Math.abs(px) > 0.05) {
-            double scaled = Math.signum(px) * Math.max(Math.abs(px), Math.sqrt(Math.max(0, mag * mag - ny * ny)));
+            double full = Math.sqrt(Math.max(0, mag * mag - ny * ny));
+            double scaled = Math.signum(px) * Math.max(Math.abs(px), Math.abs(px) + share * (full - Math.abs(px)));
             nx = clampAxis(scaled, wallCap[0], wallCap[1]);
         }
         if (nx == fx && ny == fy) {
@@ -1232,7 +1459,6 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         switch (mode) {
             case TO_FLOWER: m = String.format(java.util.Locale.US, "to flower, %.0f in left%s", remaining,
                     Double.isNaN(flowerLoweredAt) ? "" : ", lowering"); break;
-            case FLOWER_LOWER_WAIT: m = "waiting for the flower to lower"; break;
             case FLOWER_IN: m = "driving into the flower"; break;
             case FLOWER_SHAKE: m = "shake"; break;
             case TO_SHOOT: m = String.format(java.util.Locale.US, "to shoot spot, %.0f in left%s", remaining,
