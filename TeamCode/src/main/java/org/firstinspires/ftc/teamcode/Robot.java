@@ -317,6 +317,47 @@ public class Robot {
     }
 
     // lf, rf, lb, rb, same order as MotorPowers and InputHandling
+    // End of a teleop match: every motor at 0 power and braking, the transfer and intake servos stopped. The flower
+    // servo stays where it is. Call once, endMatchStopDone() puts things back
+    private DcMotor.ZeroPowerBehavior shootZeroPowerBefore = null;
+    public void endMatchStop() {
+        for (DcMotorEx m : new DcMotorEx[]{leftFront, rightFront, leftBack, rightBack, intakeMotor1, shootMotor}) {
+            if (m != null) {
+                if (m == shootMotor) {
+                    shootZeroPowerBefore = m.getZeroPowerBehavior();
+                }
+                m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+                m.setPower(0);
+            }
+        }
+        if (transferServo != null) {
+            transferServo.setPower(0);
+        }
+        if (intakeServoLeft != null && intakeServoRight != null) {
+            intakeServoLeft.setPower(0);
+            intakeServoRight.setPower(0);
+        }
+        java.util.Arrays.fill(sentDrivePower, 0);
+        sentIntakePower = 0;
+        sentShootFeedPower = 0;
+    }
+
+    // After endMatchStop: intake and flywheel back to how they were, the flywheel control starts over
+    public void endMatchStopDone() {
+        if (intakeMotor1 != null) {
+            intakeMotor1.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+        }
+        if (shootMotor != null && shootZeroPowerBefore != null) {
+            shootMotor.setZeroPowerBehavior(shootZeroPowerBefore);
+        }
+        customFlywheelRunning = false;
+        if (shooterSpinUp != null) {
+            shooterSpinUp.forgetMode();
+        }
+        resendShooterOutputs();
+        java.util.Arrays.fill(sentDrivePower, Double.NaN);
+    }
+
     public DcMotorEx[] getDriveMotors() {
         return new DcMotorEx[]{leftFront, rightFront, leftBack, rightBack};
     }

@@ -32,11 +32,10 @@ import java.util.Locale;
 //            While the transfer spins the intake runs 1.0 by itself (RT doesn't change it), LT = stop.
 //            Right bumper = shoot (transfer, full power, also past g1's 4 balls per press; does nothing over 20 deg off
 //            the shot unless back was pressed in the last 30 s), hold left bumper = stop shooting,
-//            hold a = transfer and intake backwards, hold x flower, hold b = wiggle side to side to free a stuck flower,
-//            back = relocalize from the Limelight,
-//            right stick click = flywheel RPM by distance until g1 next presses RT or LT (or a preset is picked),
+//            hold a = transfer and intake backwards, hold x flower, b = switch the auto park spot (ParkButtonMap and
+//            Cayden teleop, nothing in the others), back = relocalize from the Limelight,
 //            right stick up / right / left / down = flywheel preset RPM until g1 aims (aiming always uses the
-//            automatic RPM, then goes back to right, the default), y = turn the transfer about a
+//            automatic RPM, then back to the smart RPM, see SMART_RPM_), y = turn the transfer about a
 //            quarter turn (moves the balls up), left stick click = ball count 0.
 //            Non-match teleops: dpad = a shot tag's direction, then x / y / b / a = how far off (instead of the above),
 //            left stick all the way left = the ball went in
@@ -184,18 +183,6 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // sideways doesn't flip between them
     public static double TRAVEL_TURN_SWITCH_DEG = 20;
 
-    // ---------------- Tuning: wiggle (g2 b) ----------------
-    // Goes this far right first, then twice this far left, then twice this far right, and so on (inches)
-    // 2026-12-09: 1.5 -> 2.5
-    public static double WIGGLE_DISTANCE = 2.5;
-    // Power toward the wiggle target until this close, then none (the drive motors brake), inches
-    public static double WIGGLE_MAX_POWER = 1.0;
-    public static double WIGGLE_COAST_DISTANCE = 1.0;
-    // Turns around this close to the target or once past it, inches
-    public static double WIGGLE_TOLERANCE = 0.5;
-    // Turns around after this many seconds even if it didn't get there (stuck on the flower)
-    public static double WIGGLE_LEG_TIMEOUT = 0.5;
-
     // ---------------- Tuning: shooter ----------------
     // Runs the clearance model only while RT / LT is held. It was 9 ms of a 36 ms loop (p90 24 ms, teleop
     // 2026-11-30) every loop. Otherwise the RPM comes from ShotCalculator's model RPM table. False = every loop
@@ -209,10 +196,17 @@ public class         WorkingBotButtonMap extends PinpointBM {
     private int modelLoop = 0;
     // RPM when the automatic RPM can't be worked out and there was no valid shot yet this run
     public static double FIXED_RPM = 192;
+    // Not aiming and no g2 preset: the flywheel spins to the standing shot RPM for where the robot will be this many
+    // seconds ahead at its speed now, kept within the RPMs drivers really shoot at (teleop shot targets 12-04 to 12-07:
+    // 186 to 240), so an RT press finds it close and doesn't restart the spin up (CustomFlywheel, 40+ RPM jumps).
+    // Not field tested yet (2026-12-15)
+    public static double SMART_RPM_LOOKAHEAD = 0.5;
+    public static double SMART_RPM_MIN = 186;
+    public static double SMART_RPM_MAX = 240;
     // g2 right stick presets while g1 isn't aiming, held until g1 aims (2026-12-09, from teleop shot targets 12-04
     // to 12-07: close 186-193, mid about 200, a few 216-218, far 238-240)
     // Lowest at right, going up clockwise (right, down, left, up)
-    // Right = ThreeCycleAutoBase.FIRST_SHOT_RPM, the preload volley. Also the RPM while not aiming with no preset
+    // Right = ThreeCycleAutoBase.FIRST_SHOT_RPM, the preload volley. Also the RPM with no field position
     public static double PRESET_RIGHT_RPM = 191;
     // Down = mid field
     public static double PRESET_DOWN_RPM = 200;
@@ -326,11 +320,6 @@ public class         WorkingBotButtonMap extends PinpointBM {
     private boolean travelIntakeLeads = true;
     // g1 x toggles: true = the right bumper always turns the intake to lead, false = intake or back, whichever is closer
     private boolean travelIntakeOnly = false;
-    // g2 b wiggle: where it started, the robot's right at the start, and which side it is heading to
-    private boolean wiggling = false;
-    private double wiggleStartX, wiggleStartY, wiggleRightX, wiggleRightY;
-    private int wiggleSide = 1;
-    private long wiggleLegStartNanos = 0;
 
     private enum StrafeStage { APPROACH, STRAFE }
     private StrafeStage strafeStage = StrafeStage.APPROACH;
@@ -387,7 +376,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Reused every loop so getPowers() / getState() don't make new objects
     private final MotorPowers drivePowers = new MotorPowers();
     private final double[] state = new double[4];
-    // Field (x, y) power set by the wiggle / strafe
+    // Field (x, y) power set by the strafe
     private double fieldPowerX, fieldPowerY;
 
     // True = this teleop shoots with SweepShotConfig's settings instead of the older ones. Called from the constructor,
@@ -671,12 +660,6 @@ public class         WorkingBotButtonMap extends PinpointBM {
 
         boolean strafeHeld = isStrafeHeld();
         boolean aimHeld = isAimHeld();
-        // A new g1 RT / LT press ends g2's distance RPM
-        boolean g1TriggerHeld = aimHeld || g1.left_trigger > TRIGGER_PRESSED;
-        if (g1TriggerHeld && !g1TriggerLast) {
-            distanceRPM = false;
-        }
-        g1TriggerLast = g1TriggerHeld;
         boolean aiming = (strafeHeld || aimHeld) && fieldPoseKnown;
         lastAiming = aiming;
         if (!strafeHeld || driverTranslating) {
@@ -799,18 +782,11 @@ public class         WorkingBotButtonMap extends PinpointBM {
                     loopSeconds * 1000, averageLoopSeconds * 1000, shownMaxLoopSeconds * 1000);
         }
 
-        // Translation: the driver always wins, then the wiggle, otherwise strafe while LT is held
-        boolean wiggleHeld = isWiggleHeld() && !driverTranslating;
-        if (!wiggleHeld) {
-            wiggling = false;
-        }
+        // Translation: an auto drive, otherwise the driver, otherwise strafe while LT is held
         boolean useFieldPower = false;
         if (autoDriving) {
             fieldPowerX = autoDriveOut[0];
             fieldPowerY = autoDriveOut[1];
-            useFieldPower = true;
-        } else if (wiggleHeld) {
-            setWiggleFieldPower(position);
             useFieldPower = true;
         } else if (strafeHeld && fieldPoseKnown && !driverTranslating) {
             setStrafeFieldPower(position);
@@ -910,35 +886,6 @@ public class         WorkingBotButtonMap extends PinpointBM {
             return x > 0 ? 0 : Math.PI;
         }
         return y > 0 ? Math.PI / 2 : -Math.PI / 2;
-    }
-
-    // Sets the field (x, y) power for the wiggle: right WIGGLE_DISTANCE from where it started, then back and forth
-    // between WIGGLE_DISTANCE left and right of that start. Works without a field position, it only needs to move
-    private void setWiggleFieldPower(KalmanPositionFilter.FieldPosition position) {
-        long now = System.nanoTime();
-        if (!wiggling) {
-            wiggling = true;
-            wiggleStartX = position.xInches;
-            wiggleStartY = position.yInches;
-            // Robot right is the heading turned 90 deg clockwise
-            wiggleRightX = Math.sin(position.headingRadians);
-            wiggleRightY = -Math.cos(position.headingRadians);
-            wiggleSide = 1;
-            wiggleLegStartNanos = now;
-        }
-        double along = (position.xInches - wiggleStartX) * wiggleRightX + (position.yInches - wiggleStartY) * wiggleRightY;
-        // Inches still to go toward this side's target, below 0 once past it
-        double toGo = WIGGLE_DISTANCE - wiggleSide * along;
-        boolean legTimedOut = (now - wiggleLegStartNanos) / 1_000_000_000.0 > WIGGLE_LEG_TIMEOUT;
-        if (toGo < WIGGLE_TOLERANCE || legTimedOut) {
-            wiggleSide = -wiggleSide;
-            wiggleLegStartNanos = now;
-            toGo = WIGGLE_DISTANCE - wiggleSide * along;
-        }
-        // Full power until WIGGLE_COAST_DISTANCE from the target, then none
-        double power = toGo > WIGGLE_COAST_DISTANCE ? wiggleSide * WIGGLE_MAX_POWER : 0;
-        fieldPowerX = wiggleRightX * power;
-        fieldPowerY = wiggleRightY * power;
     }
 
     // Turn rate the aim target is worked out with: the target's own rate from the last loop, not the measured one.
@@ -1496,7 +1443,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Shown on the Modes line
     protected String getRPMModeName() {
         if (lastAiming) return "auto";
-        if (distanceRPM) return "distance";
+        if (!presetPicked) return String.format(Locale.US, "smart %.0f", lastSmartRPM);
         return String.format(Locale.US, "preset %s %.0f", PRESET_NAMES[presetDir], presetRPM());
     }
 
@@ -1511,8 +1458,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     }
 
     // Aiming: always the automatic RPM, or with no valid shot the last valid shot's RPM (FIXED_RPM if there was none
-    // yet), and auto shoot is off then. Not aiming: the RPM for the distance after a g2 right stick click (the
-    // preset without a field position), otherwise g2's preset, right when none was picked.
+    // yet), and auto shoot is off then. Not aiming: g2's preset, or the smart RPM when none was picked.
     // ShootTestButtonMap replaces this
     protected double getShooterRPM() {
         boolean valid = shot != null && shot.valid;
@@ -1521,18 +1467,38 @@ public class         WorkingBotButtonMap extends PinpointBM {
         }
         rpmFallback = false;
         if (!lastAiming) {
-            if (distanceRPM && valid) {
-                return shot.rpm;
-            }
-            return presetRPM();
+            return presetPicked ? presetRPM() : smartRPM();
         }
-        presetDir = PRESET_RIGHT;
+        presetPicked = false;
         if (valid) {
             return shot.rpm;
         }
         rpmFallback = true;
         return Double.isNaN(lastValidRPM) ? FIXED_RPM : lastValidRPM;
     }
+    // Standing RPM SMART_RPM_LOOKAHEAD s ahead, between SMART_RPM_MIN and SMART_RPM_MAX. PRESET_RIGHT_RPM without a
+    // field position
+    private double smartRPM() {
+        KalmanPositionFilter.FieldPosition p = lastPosition;
+        if (p == null || !positionFilter.hasFieldPose()) {
+            lastSmartRPM = PRESET_RIGHT_RPM;
+            return lastSmartRPM;
+        }
+        double lo = 10, hi = 134;
+        double x = Math.max(lo, Math.min(hi, p.xInches + velX * SMART_RPM_LOOKAHEAD));
+        double y = Math.max(lo, Math.min(hi, p.yInches + velY * SMART_RPM_LOOKAHEAD));
+        double cellX = 72 + (red ? -ShotCalculator.HIVE_X_FROM_CENTER : ShotCalculator.HIVE_X_FROM_CENTER);
+        double cellY = 72 + (y >= 72 ? 1 : -1) * ShotCalculator.CELL_Y_FROM_CENTER;
+        double heading = Math.atan2(cellY - y, cellX - x) + ShotCalculator.PEDRO_HEADING_OFFSET;
+        ShotCalculator.Shot s = ShotCalculator.solve(x, y, heading, 0, 0, 0, 0, 0, red, false);
+        if (s != null && s.valid) {
+            lastSmartRPM = Math.max(SMART_RPM_MIN, Math.min(SMART_RPM_MAX, s.rpm));
+        }
+        return lastSmartRPM;
+    }
+    private double lastSmartRPM = PRESET_RIGHT_RPM;
+    private boolean presetPicked = false;
+
     // RPM of the last valid shot, NaN before the first. rpmFallback = this loop's RPM is a fallback, no auto shoot
     private double lastValidRPM = Double.NaN;
     private boolean rpmFallback = false;
@@ -1696,9 +1662,16 @@ public class         WorkingBotButtonMap extends PinpointBM {
         return g2.x && !flowerBlocked;
     }
 
-    // g2 b, unless this press of b ended a shot tag. The shooting tests use b to tag balls, so they turn it off
-    protected boolean isWiggleHeld() {
-        return g2.b && !wiggleBlocked;
+    // g2 b (switches the auto park spot), unless this press of b ended a shot tag. The shooting tests use b to tag
+    // balls, so they turn it off
+    protected boolean isG2BHeld() {
+        return g2.b && !bBlocked;
+    }
+
+    // Cayden teleop: g2 stick clicks start drives, so the left one doesn't set the ball count to 0, a right stick preset only counts when the stick comes back without a click, and the left stick
+    // "in" tag too. Return a constant
+    protected boolean g2StickDrivesEnabled() {
+        return false;
     }
 
     // ---------------- g2 buttons and shot tags ----------------
@@ -1716,7 +1689,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
     private double rpmStickReleased = Double.NEGATIVE_INFINITY;
     // Seconds after the right stick comes back to center before another preset push counts
     public static double RPM_STICK_LOCKOUT = 0.25;
-    // g2's preset, back to right when g1 aims
+    // g2's preset, dropped (back to the smart RPM) when g1 aims
     private static final int PRESET_RIGHT = 0, PRESET_DOWN = 1, PRESET_LEFT = 2, PRESET_UP = 3;
     private static final String[] PRESET_NAMES = {"right", "down", "left", "up"};
     private int presetDir = PRESET_RIGHT;
@@ -1730,14 +1703,9 @@ public class         WorkingBotButtonMap extends PinpointBM {
     private boolean g2Empty;
     // x ended a tag: the flower stays up until x is let go
     private boolean flowerBlocked = false;
-    // Same for a and the transfer back, and b and the wiggle
+    // Same for a and the transfer back, and b and the park spot switch
     private boolean transferBackBlocked = false;
-    private boolean wiggleBlocked = false;
-    // g2 right stick click last loop, for the shoot mode switch
-    private boolean modeButtonLast = false;
-    // g2 right stick click turns it on: RPM by distance while not aiming, until g1's next RT / LT press
-    private boolean distanceRPM = false;
-    private boolean g1TriggerLast = false;
+    private boolean bBlocked = false;
     // Shots counted when the current g1 RT / LT press started, for BALLS_PER_PRESS
     private boolean pressTriggerLast = false;
     private int pressStartShots = 0;
@@ -1793,7 +1761,7 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 if (i == 4) {
                     flowerBlocked = true;
                 } else if (i == 6) {
-                    wiggleBlocked = true;
+                    bBlocked = true;
                 } else if (i == 7) {
                     transferBackBlocked = true;
                 }
@@ -1814,61 +1782,98 @@ public class         WorkingBotButtonMap extends PinpointBM {
             transferBackBlocked = false;
         }
         if (!g2.b) {
-            wiggleBlocked = false;
+            bBlocked = false;
         }
-        // Right stick click = RPM by distance until g1 next presses RT or LT
-        if (g2.right_stick_button && !modeButtonLast) {
-            distanceRPM = true;
-        }
-        modeButtonLast = g2.right_stick_button;
-        // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake)
+        boolean stickDrives = g2StickDrivesEnabled();
+        // Left stick all the way left = the ball went in (drops a direction being pressed, it was a mistake).
+        // Cayden teleop: counted when the stick comes back, and not if the stick was clicked on the way (a drive)
         if (!inStickDown && g2.left_stick_x < -IN_STICK) {
             inStickDown = true;
-            if (tagShots) {
-                tagEvents.append(String.format(Locale.US, "%.3f,press,stick_left,%d,%d\n", now, lastShots,
-                        ballCounter.getCount()));
-                tagCount++;
-                lastTagText = "in";
-                tagEvents.append(String.format(Locale.US, "%.3f,tag,in%s,%d,%d\n", now,
-                        pendingDirection != 0 ? " (dropped " + directionName(pendingDirection) + ")" : "",
-                        lastShots, ballCounter.getCount()));
-                pendingDirection = 0;
+            inStickClicked = g2.left_stick_button || now - leftClickSeconds < STICK_CLICK_GRACE;
+            if (tagShots && !stickDrives) {
+                tagStickIn(now);
             }
         } else if (inStickDown && g2.left_stick_x > -STICK_REARM) {
             inStickDown = false;
-            if (tagShots) {
+            if (tagShots && stickDrives && !inStickClicked) {
+                tagStickIn(now);
+            }
+            if (tagShots && (!stickDrives || !inStickClicked)) {
                 tagEvents.append(String.format(Locale.US, "%.3f,release,stick_left,%d,%d\n", now, lastShots,
                         ballCounter.getCount()));
             }
         }
-        // Left stick click sets the ball count to 0
-        if (g2.left_stick_button && !emptyButtonLast) {
+        if (g2.left_stick_button) {
+            leftClickSeconds = now;
+            if (inStickDown) {
+                inStickClicked = true;
+            }
+        }
+        // Left stick click sets the ball count to 0 (Cayden teleop: a drive instead)
+        if (g2.left_stick_button && !emptyButtonLast && !stickDrives) {
             g2Empty = true;
         }
         emptyButtonLast = g2.left_stick_button;
         // Right stick picks a preset RPM, only while g1 isn't aiming. Once per push: holding it through an aim
         // doesn't bring the preset back. Stick up is negative
         // After a push it has to come back under STICK_REARM, then RPM_STICK_LOCKOUT must pass before the next push
-        // counts, so the stick springing back past center doesn't pick the opposite preset
+        // counts, so the stick springing back past center doesn't pick the opposite preset.
+        // Cayden teleop: picked when the stick comes back, and not if it was clicked during the push (a drive)
         double sx = g2.right_stick_x, sy = g2.right_stick_y;
         double stick = Math.max(Math.abs(sx), Math.abs(sy));
         double stickNow = System.nanoTime() / 1e9;
+        if (g2.right_stick_button) {
+            rightClickSeconds = stickNow;
+            if (rpmStickDown) {
+                rpmStickClicked = true;
+            }
+        }
         if (rpmStickDown) {
             if (stick < STICK_REARM) {
                 rpmStickDown = false;
                 rpmStickReleased = stickNow;
+                if (stickDrives && !rpmStickClicked) {
+                    pickPreset(pushedPreset);
+                }
             }
         } else if (stick > RPM_STICK && stickNow - rpmStickReleased >= RPM_STICK_LOCKOUT) {
             rpmStickDown = true;
-            if (!lastAiming) {
-                distanceRPM = false;
-                if (Math.abs(sy) >= Math.abs(sx)) {
-                    presetDir = sy < 0 ? PRESET_UP : PRESET_DOWN;
-                } else {
-                    presetDir = sx > 0 ? PRESET_RIGHT : PRESET_LEFT;
-                }
+            rpmStickClicked = g2.right_stick_button || stickNow - rightClickSeconds < STICK_CLICK_GRACE;
+            if (Math.abs(sy) >= Math.abs(sx)) {
+                pushedPreset = sy < 0 ? PRESET_UP : PRESET_DOWN;
+            } else {
+                pushedPreset = sx > 0 ? PRESET_RIGHT : PRESET_LEFT;
+            }
+            if (!stickDrives) {
+                pickPreset(pushedPreset);
             }
         }
+    }
+
+    // A click this soon before a stick push still counts as part of it, seconds
+    public static double STICK_CLICK_GRACE = 0.3;
+    private boolean inStickClicked = false, rpmStickClicked = false;
+    private double leftClickSeconds = Double.NEGATIVE_INFINITY, rightClickSeconds = Double.NEGATIVE_INFINITY;
+    private int pushedPreset = PRESET_RIGHT;
+
+    // g2 right stick preset, only while g1 isn't aiming
+    private void pickPreset(int dir) {
+        if (!lastAiming) {
+            presetDir = dir;
+            presetPicked = true;
+        }
+    }
+
+    // Shot tag "in" from the g2 left stick
+    private void tagStickIn(double now) {
+        tagEvents.append(String.format(Locale.US, "%.3f,press,stick_left,%d,%d\n", now, lastShots,
+                ballCounter.getCount()));
+        tagCount++;
+        lastTagText = "in";
+        tagEvents.append(String.format(Locale.US, "%.3f,tag,in%s,%d,%d\n", now,
+                pendingDirection != 0 ? " (dropped " + directionName(pendingDirection) + ")" : "",
+                lastShots, ballCounter.getCount()));
+        pendingDirection = 0;
     }
 
     // long / short then left / right, joined with spaces

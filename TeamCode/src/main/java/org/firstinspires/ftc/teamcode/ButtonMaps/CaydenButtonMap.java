@@ -26,6 +26,13 @@ import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 //   always turns the intake or the back, whichever is closer: a fast turn that stops a little short, see RB_).
 // Driving by hand brakes for the field walls (not the HIVE), and turning by hand next to a wall pushes off it just
 // enough for the corners to clear, then back. See the wall braking settings
+// g2 right stick click = drive to a flower: the one the stick points at (like g1's dpad), or the nearest one with the
+//   stick centered. g2 left stick click with the stick on a diagonal = that g1 dpad diagonal's shoot spot drive.
+//   While g2 keeps that stick off center, g1 can't take the drive over.
+// Auto park (also ParkButtonMap, the match and working bot teleops): turned on at init with dpad right (g1 or g2),
+// dpad left = off. Drives to the left park spot (g2 b switches left / right) so it stops PARK_STOP_EARLY before the
+// end of teleop. g1 can't take it over; it never starts or goes on while g2 b is held or g2 holds a stick drive, and
+// once it no longer has time it doesn't try
 public class CaydenButtonMap extends WorkingBotButtonMap {
     // ---------------- Tuning: dpad drives ----------------
     public static double DRIVE_MAX_POWER = 1.0;
@@ -207,8 +214,34 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double WALL_HUG_RELEASE = 0.3;
     public static double WALL_HUG_TIMEOUT = 1.5;
 
+    // ---------------- Tuning: g2 stick drives (Cayden teleop) ----------------
+    // A click with the stick pushed past this picks a direction. The drive can't be taken over by g1 while the stick is
+    // past G2_STICK_HOLD
+    public static double G2_STICK_DIRECTION = 0.5;
+    public static double G2_STICK_HOLD = 0.3;
+
+    // ---------------- Tuning: auto park ----------------
+    // Teleop length from start, and the robot must have stopped this long before its end, seconds
+    public static double MATCH_SECONDS = 120;
+    public static double PARK_STOP_EARLY = 0.6;
+    // Park pick time: estimated drive time (estimateTime, or the turn at PARK_TURN_DPS if that is longer) x
+    // PARK_TIME_SCALE + PARK_TIME_BASE for settling. Not field tested yet: raise them if it gets cut short
+    public static double PARK_TIME_SCALE = 1.25;
+    public static double PARK_TIME_BASE = 0.6;
+    public static double PARK_TURN_DPS = 180;
+    // Starts this much before the latest start that still fits, seconds
+    public static double PARK_START_MARGIN = 0.4;
+    // Estimate worked out every this many seconds from this match time on (it plans a path, ~ms)
+    public static double PARK_ESTIMATE_EVERY = 0.25;
+    public static double PARK_PLAN_FROM = 95;
+    // Park poses, the same as the ThreeCycle LeftPark / RightPark autos
+    public static final Pose BLUE_LEFT_PARK = new Pose(130.9674, 20.8556, Math.toRadians(180));
+    public static final Pose BLUE_RIGHT_PARK = new Pose(130.9674, 50.5607, Math.toRadians(180));
+    public static final Pose RED_LEFT_PARK = new Pose(13.0326, 121.3144, Math.toRadians(0));
+    public static final Pose RED_RIGHT_PARK = new Pose(13.0326, 93.4393, Math.toRadians(0));
+
     private enum Mode { NONE, TO_FLOWER, FLOWER_IN, FLOWER_SHAKE, FLOWER_HOLD, TO_SHOOT, SHOOT_HOLD,
-        TO_MIRROR, TO_CORNER, CORNER_IN, CORNER_PUSH }
+        TO_MIRROR, TO_CORNER, CORNER_IN, CORNER_PUSH, TO_PARK, PARKED }
     private Mode mode = Mode.NONE;
     private String lastResult = "";
     // CornerParkTeleOp: corner to drive to once the field pose is known (null = none), and the one driven to
@@ -261,6 +294,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private int dpadCombo = 0, dpadFired = 0;
     private double dpadSince = 0;
 
+    // g2 stick drive: 0 = none, 1 = started by the right stick, 2 = the left stick
+    private int g2Drive = 0;
+    private boolean g2RightClickLast = false, g2LeftClickLast = false;
+
+    // Auto park: on (set at init), right spot instead of left, the op mode's seconds since start (NaN = not given)
+    private boolean autoPark = false, parkRight = false, parkSkipped = false, g2BLast = false;
+    private double matchSeconds = Double.NaN;
+    private double parkEstimate = Double.NaN, parkEstimateAt = Double.NEGATIVE_INFINITY;
+    private boolean parkWasBlocked = false;
+
     // Wall braking per wall (-x, +x, -y, +y)
     private final boolean[] wallPressing = new boolean[4];
     private final boolean[] wallIgnore = new boolean[4];
@@ -281,9 +324,20 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // Only changed here in code
     public static final boolean USE_SWEEP_SHOT_CONFIG = true;
 
+    // False = ParkButtonMap: the plain WorkingBotButtonMap teleop plus auto park only. Called from the constructor,
+    // return a constant
+    protected boolean caydenControls() {
+        return true;
+    }
+
     @Override
     protected boolean useSweepShotConfig() {
-        return USE_SWEEP_SHOT_CONFIG;
+        return caydenControls() ? USE_SWEEP_SHOT_CONFIG : super.useSweepShotConfig();
+    }
+
+    @Override
+    protected boolean g2StickDrivesEnabled() {
+        return caydenControls();
     }
 
     // Slow final aim to a tighter tolerance (WorkingBotButtonMap.FINE_AIM_*) and no pauses in the rest of a volley
@@ -293,12 +347,12 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
 
     @Override
     protected boolean useFineAim() {
-        return USE_FINE_AIM;
+        return caydenControls() ? USE_FINE_AIM : super.useFineAim();
     }
 
     @Override
     protected boolean useVolleyFeed() {
-        return USE_VOLLEY_FEED;
+        return caydenControls() ? USE_VOLLEY_FEED : super.useVolleyFeed();
     }
 
     public CaydenButtonMap(OpMode op, Robot r, boolean red) {
@@ -333,7 +387,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // g1 left bumper is the intake here, not the flower turn
     @Override
     protected boolean flowerTurnEnabled() {
-        return false;
+        return !caydenControls();
     }
 
     // ---------------- Dpad drives ----------------
@@ -342,10 +396,25 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     protected boolean updateAutoDrive(KalmanPositionFilter.FieldPosition position, boolean fieldPoseKnown,
                                       double[] out) {
         double now = System.nanoTime() / 1e9;
-        boolean a = g1.a;
+        boolean cayden = caydenControls();
+        boolean a = cayden && g1.a;
         boolean aPressed = a && !aLast;
         aLast = a;
-        if (driverInput()) {
+        // g2 b: switches the park spot, and holds the park while pressed
+        boolean bHeld = isG2BHeld();
+        if (bHeld && !g2BLast) {
+            parkRight = !parkRight;
+            parkEstimateAt = Double.NEGATIVE_INFINITY;
+        }
+        g2BLast = bHeld;
+        if (mode == Mode.NONE) {
+            g2Drive = 0;
+        }
+        // A g2 stick drive can't be taken over by g1 while its stick is off center, nor can a park
+        boolean g2Held = g2Drive != 0 && g2StickOff(g2Drive);
+        boolean parking = mode == Mode.TO_PARK || mode == Mode.PARKED;
+        boolean locked = g2Held || parking;
+        if (driverInput() && !locked) {
             // The driver takes over. At a flower the intake keeps going a moment and the flower stays down
             if (isFlowerMode()) {
                 flowerTailUntil = now + FLOWER_TAIL_SECONDS;
@@ -356,20 +425,25 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             mode = Mode.NONE;
             readDpad(now, false, position);
         } else {
-            readDpad(now, fieldPoseKnown, position);
-            if (aPressed && fieldPoseKnown) {
+            readDpad(now, cayden && fieldPoseKnown && !locked, position);
+            if (aPressed && fieldPoseKnown && !locked) {
                 startMirror(position.xInches, position.yInches, position.headingRadians, now);
             }
+        }
+        if (cayden) {
+            readG2Sticks(now, fieldPoseKnown, position);
         }
         if (pendingCorner != null && fieldPoseKnown && !driverInput()) {
             startCorner(position.xInches, position.yInches, position.headingRadians, pendingCorner, now);
             pendingCorner = null;
         }
+        g2Held = g2Drive != 0 && mode != Mode.NONE && g2StickOff(g2Drive);
+        updatePark(now, position, fieldPoseKnown, bHeld, g2Held);
         if (!fieldPoseKnown && mode != Mode.NONE) {
             mode = Mode.NONE;
             lastResult = "no field position";
         }
-        showTelemetry();
+        showTelemetry(g2Held);
         if (mode == Mode.NONE || mode == Mode.SHOOT_HOLD) {
             // SHOOT_HOLD aims through isAimHeld()
             return false;
@@ -487,6 +561,20 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                     stop("mirror drive timed out");
                 }
                 break;
+            case TO_PARK: {
+                boolean there = followPath(x, y, h, out);
+                if (there || matchSeconds >= MATCH_SECONDS - PARK_STOP_EARLY) {
+                    // Stops here, the drive motors brake
+                    mode = Mode.PARKED;
+                    out[0] = out[1] = out[2] = 0;
+                    lastResult = there ? "parked" : String.format(java.util.Locale.US,
+                            "out of time, stopped %.1f in from the park spot", Math.hypot(target.x() - x, target.y() - y));
+                }
+                break;
+            }
+            case PARKED:
+                // Sits still to the end
+                break;
             default:
                 break;
         }
@@ -499,6 +587,123 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 || Math.abs(g1.right_stick_x) > RIGHT_STICK_TRIGGER
                 || g1.right_trigger > 0.3 || g1.left_trigger > 0.3
                 || g1.right_bumper;
+    }
+
+    // The g2 stick that started a drive (1 right, 2 left) is off center
+    private boolean g2StickOff(int stick) {
+        return stick == 1 ? Math.hypot(g2.right_stick_x, g2.right_stick_y) > G2_STICK_HOLD
+                : Math.hypot(g2.left_stick_x, g2.left_stick_y) > G2_STICK_HOLD;
+    }
+
+    // g2 right stick click = the flower the stick points at (nearest with it centered), left stick click on a diagonal =
+    // that dpad diagonal's shoot spot. Replaces any drive but a park while g2 b is held
+    private void readG2Sticks(double now, boolean fieldPoseKnown, KalmanPositionFilter.FieldPosition position) {
+        boolean right = g2.right_stick_button, left = g2.left_stick_button;
+        boolean rightPressed = right && !g2RightClickLast, leftPressed = left && !g2LeftClickLast;
+        g2RightClickLast = right;
+        g2LeftClickLast = left;
+        // Parked: stays still to the end
+        if (!fieldPoseKnown || mode == Mode.PARKED || (!rightPressed && !leftPressed)) {
+            return;
+        }
+        double x = position.xInches, y = position.yInches, h = position.headingRadians;
+        if (rightPressed) {
+            double sx = g2.right_stick_x, sy = g2.right_stick_y;
+            if (Math.hypot(sx, sy) >= G2_STICK_DIRECTION) {
+                // Stick up is negative
+                boolean vertical = Math.abs(sy) >= Math.abs(sx);
+                startDpadDrive(vertical && sy < 0, vertical && sy > 0, !vertical && sx < 0, !vertical && sx > 0,
+                        x, y, h, now);
+            } else {
+                Pose flower = flowerPoses[wallOf(getNearestFlowerHeading(x - 72, y - 72))];
+                startFlower(x, y, h, flower, now);
+            }
+            g2Drive = 1;
+        } else {
+            double sx = g2.left_stick_x, sy = g2.left_stick_y;
+            if (Math.hypot(sx, sy) < G2_STICK_DIRECTION) {
+                lastResult = "g2 left stick click: push the stick toward a diagonal";
+                return;
+            }
+            startDpadDrive(sy < 0, sy >= 0, sx < 0, sx >= 0, x, y, h, now);
+            g2Drive = 2;
+        }
+    }
+
+    // Auto park on or off, set by the op mode at init
+    public void setAutoPark(boolean on) {
+        autoPark = on;
+    }
+
+    public boolean isAutoParkOn() {
+        return autoPark;
+    }
+
+    public boolean isParkRight() {
+        return parkRight;
+    }
+
+    // Seconds since the op mode's start, every loop
+    public void setMatchSeconds(double seconds) {
+        matchSeconds = seconds;
+    }
+
+    private Pose parkPose() {
+        if (red) {
+            return parkRight ? RED_RIGHT_PARK : RED_LEFT_PARK;
+        }
+        return parkRight ? BLUE_RIGHT_PARK : BLUE_LEFT_PARK;
+    }
+
+    // Starts the park once it is due. Never while g2 b is held (that also stops one on the way) or g2 holds a stick
+    // drive, and not at all once it no longer fits before MATCH_SECONDS - PARK_STOP_EARLY
+    private void updatePark(double now, KalmanPositionFilter.FieldPosition position, boolean fieldPoseKnown,
+                            boolean bHeld, boolean g2Held) {
+        if (!autoPark || Double.isNaN(matchSeconds) || parkSkipped) {
+            return;
+        }
+        boolean parking = mode == Mode.TO_PARK || mode == Mode.PARKED;
+        if (bHeld || g2Held) {
+            if (mode == Mode.TO_PARK && bHeld) {
+                mode = Mode.NONE;
+                lastResult = "park held by g2 b";
+            }
+            parkWasBlocked = true;
+            return;
+        }
+        if (parking || !fieldPoseKnown || matchSeconds < PARK_PLAN_FROM) {
+            return;
+        }
+        double x = position.xInches, y = position.yInches, h = position.headingRadians;
+        if (parkWasBlocked || now - parkEstimateAt >= PARK_ESTIMATE_EVERY) {
+            parkEstimate = parkTimeEstimate(x, y, h);
+            parkEstimateAt = now;
+            parkWasBlocked = false;
+        }
+        double latestStart = MATCH_SECONDS - PARK_STOP_EARLY - parkEstimate;
+        if (matchSeconds < latestStart - PARK_START_MARGIN) {
+            return;
+        }
+        if (matchSeconds > latestStart) {
+            parkSkipped = true;
+            lastResult = "no time left to park, not parking";
+            return;
+        }
+        Pose p = parkPose();
+        target = p;
+        startPath(x, y, h, planPath(x, y, p.x(), p.y()), p.heading(), now);
+        g2Drive = 0;
+        mode = Mode.TO_PARK;
+        lastResult = "parking";
+    }
+
+    // Seconds to the park spot from here
+    private double parkTimeEstimate(double x, double y, double h) {
+        Pose p = parkPose();
+        double[][] pts = planPath(x, y, p.x(), p.y());
+        double drive = pts.length > 1 ? estimateTime(pts[0], java.util.Arrays.copyOfRange(pts, 1, pts.length)) : 0;
+        double turn = turnSize(h, p.heading()) / Math.toRadians(Math.max(1, PARK_TURN_DPS));
+        return Math.max(drive, turn) * PARK_TIME_SCALE + PARK_TIME_BASE;
     }
 
     private boolean isFlowerMode() {
@@ -550,7 +755,13 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         }
         dpadFired = combo;
         boolean up = (combo & 1) != 0, down = (combo & 2) != 0, left = (combo & 4) != 0, rightB = (combo & 8) != 0;
-        double x = position.xInches, y = position.yInches, h = position.headingRadians;
+        startDpadDrive(up, down, left, rightB, position.xInches, position.yInches, position.headingRadians, now);
+        g2Drive = 0;
+    }
+
+    // The g1 dpad's drive for these buttons: a diagonal = a shoot spot, one button = the flower on that wall
+    private void startDpadDrive(boolean up, boolean down, boolean left, boolean rightB, double x, double y, double h,
+                                double now) {
         if ((up || down) && (left || rightB)) {
             // Field side the driver calls left or right: +1 = +y, -1 = -y
             double side = rightB ? rightY : -rightY;
@@ -594,6 +805,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
 
     // Same spot across the HIVE's tipping axis (y = 72), under or around the HIVE. Heading free unless near a wall
     private void startMirror(double x, double y, double h, double now) {
+        g2Drive = 0;
         double[] s = inBlocked(x, y) ? pushOut(x, y) : new double[]{x, y};
         double tx = s[0], ty = 144 - s[1];
         if (Math.hypot(tx - x, ty - y) < MIRROR_MIN_DISTANCE) {
@@ -1192,6 +1404,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // RB_UNDERSHOOT_DEG, then none. A new turn only once it is RB_START_DEG off
     @Override
     protected double travelTurnPower(double error) {
+        if (!caydenControls()) {
+            return super.travelTurnPower(error);
+        }
         double now = System.nanoTime() / 1e9;
         if (now - rbLastCall > 0.15) {
             // New press (or the stick came back over the drive minimum)
@@ -1247,7 +1462,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             }
         }
         // g1 left bumper or left stick button: intake in (g2 a still wins)
-        if ((g1.left_bumper || g1.left_stick_button) && !g2.a && vals[1] < INTAKE_POWER) {
+        if (caydenControls() && (g1.left_bumper || g1.left_stick_button) && !g2.a && vals[1] < INTAKE_POWER) {
             vals[1] = INTAKE_POWER;
         }
         boolean down = vals[3] == 1;
@@ -1265,7 +1480,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                                       double rotate) {
         wallBraking = false;
         wallTurnPush = false;
-        if (!WALL_BRAKE) {
+        if (!WALL_BRAKE || !caydenControls()) {
             return false;
         }
         double fx = fieldPower[0], fy = fieldPower[1];
@@ -1454,7 +1669,24 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         return a1 > b0 && a0 < b1;
     }
 
-    private void showTelemetry() {
+    private void showTelemetry(boolean g2Held) {
+        if (autoPark) {
+            String p;
+            if (mode == Mode.TO_PARK) {
+                p = String.format(java.util.Locale.US, "driving to the %s spot, %.0f in left", parkRight ? "right" : "left",
+                        remaining);
+            } else if (mode == Mode.PARKED || parkSkipped) {
+                p = lastResult;
+            } else {
+                double start = MATCH_SECONDS - PARK_STOP_EARLY - parkEstimate - PARK_START_MARGIN;
+                p = String.format(java.util.Locale.US, "%s spot (g2 b switches)%s", parkRight ? "right" : "left",
+                        Double.isNaN(parkEstimate) ? "" : String.format(java.util.Locale.US, ", starts at about %.0f s", start));
+            }
+            telemetry.addData("Auto park", p);
+        }
+        if (!caydenControls()) {
+            return;
+        }
         String m;
         switch (mode) {
             case TO_FLOWER: m = String.format(java.util.Locale.US, "to flower, %.0f in left%s", remaining,
@@ -1466,7 +1698,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             case TO_MIRROR: m = String.format(java.util.Locale.US, "mirror, %.0f in left", remaining); break;
             default: m = lastResult; break;
         }
-        telemetry.addData("Dpad drive", m.isEmpty() ? "none" : m);
+        telemetry.addData("Dpad drive", (m.isEmpty() ? "none" : m) + (g2Held ? " (g2 holding)" : ""));
         if (debugTelemetry) {
             telemetry.addData("Wall gaps", "-x %.1f +x %.1f -y %.1f +y %.1f%s", wallGap[0], wallGap[1], wallGap[2],
                     wallGap[3], wallTurnPush ? ", TURN PUSH" : wallBraking ? ", BRAKING" : "");

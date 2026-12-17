@@ -5,6 +5,8 @@ import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 import org.firstinspires.ftc.robotcore.internal.system.AppUtil;
+import org.firstinspires.ftc.teamcode.ButtonMaps.CaydenButtonMap;
+import org.firstinspires.ftc.teamcode.ButtonMaps.ParkButtonMap;
 import org.firstinspires.ftc.teamcode.ButtonMaps.WorkingBotButtonMap;
 import org.firstinspires.ftc.teamcode.Localization.KalmanPositionFilter;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
@@ -73,10 +75,19 @@ public abstract class TeleOpWorkingBot extends OpMode{
     // Which HIVE to aim at and which wall is the park wall
     protected abstract boolean isRed();
 
-    // ShootTest uses its own button map
+    // ShootTest uses its own button map. The plain teleop gets auto park (ParkButtonMap)
     protected WorkingBotButtonMap createButtonMap() {
-        return new WorkingBotButtonMap(this, robot, isRed());
+        return new ParkButtonMap(this, robot, isRed());
     }
+
+    // ---------------- End of match (auto park on) ----------------
+    // All motors at 0 power and braking, the transfer and intake stopped, from this many seconds before the end of
+    // teleop (CaydenButtonMap.MATCH_SECONDS after start) for END_STOP_SECONDS
+    public static double END_STOP_EARLY = 0.3;
+    public static double END_STOP_SECONDS = 1.0;
+    private long startNanos = 0;
+    private boolean endStopped = false, endStopDone = false;
+    private boolean initRightLast = false, initLeftLast = false;
 
     @Override
     public void init() {
@@ -96,11 +107,51 @@ public abstract class TeleOpWorkingBot extends OpMode{
     @Override
     public void init_loop() {
         bm.initLoop();
+        if (bm instanceof CaydenButtonMap) {
+            // Dpad right (g1 or g2) = auto park on, dpad left = off (the default)
+            CaydenButtonMap park = (CaydenButtonMap) bm;
+            boolean right = gamepad1.dpad_right || gamepad2.dpad_right;
+            boolean left = gamepad1.dpad_left || gamepad2.dpad_left;
+            if (right && !initRightLast) park.setAutoPark(true);
+            if (left && !initLeftLast) park.setAutoPark(false);
+            initRightLast = right;
+            initLeftLast = left;
+            telemetry.addData("Auto park", park.isAutoParkOn()
+                    ? "ON, left spot (g2 b switches in the match), dpad left = off" : "off, dpad right = on");
+        }
     }
 
     @Override
     public void start() {
+        startNanos = System.nanoTime();
         bm.onStart();
+    }
+
+    // Seconds since start
+    protected double secondsSinceStart() {
+        return startNanos == 0 ? 0 : (System.nanoTime() - startNanos) / 1e9;
+    }
+
+    // True while the end of match stop holds everything still. Starts it and ends it
+    private boolean endOfMatchStop() {
+        if (!(bm instanceof CaydenButtonMap) || !((CaydenButtonMap) bm).isAutoParkOn()) {
+            return false;
+        }
+        double from = CaydenButtonMap.MATCH_SECONDS - END_STOP_EARLY;
+        double t = secondsSinceStart();
+        if (t >= from && t < from + END_STOP_SECONDS) {
+            if (!endStopped) {
+                endStopped = true;
+                robot.endMatchStop();
+            }
+            telemetry.addLine("END OF MATCH: all motors stopped");
+            return true;
+        }
+        if (endStopped && !endStopDone) {
+            endStopDone = true;
+            robot.endMatchStopDone();
+        }
+        return false;
     }
 
     @Override
@@ -121,6 +172,13 @@ public abstract class TeleOpWorkingBot extends OpMode{
             saveNew();
         }
         bm.setLogClock(matchTime.seconds());
+        if (bm instanceof CaydenButtonMap) {
+            ((CaydenButtonMap) bm).setMatchSeconds(secondsSinceStart());
+        }
+        if (endOfMatchStop()) {
+            lastLoopEndNanos = System.nanoTime();
+            return;
+        }
         if (lastLoopEndNanos != 0) {
             // Time the SDK spent between our loops (telemetry, gamepads, its own hub traffic)
             timeMax(T_SDK, loopStartNanos - lastLoopEndNanos);
