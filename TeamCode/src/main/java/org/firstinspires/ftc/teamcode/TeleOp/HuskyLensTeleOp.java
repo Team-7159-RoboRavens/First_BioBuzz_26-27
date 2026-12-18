@@ -10,7 +10,10 @@ public class HuskyLensTeleOp extends LinearOpMode {
 
     private HuskyLens huskyLens;
     private ElapsedTime timer;
-    private ElapsedTime oobTimer;
+
+    public double expectedSide(double y) {
+        return 0.5*y+0.1;
+    }
 
     @Override
     public void runOpMode() {
@@ -22,22 +25,24 @@ public class HuskyLensTeleOp extends LinearOpMode {
         waitForStart();
 
         timer = new ElapsedTime();
-        oobTimer = new ElapsedTime();
 
-        double bottomRate = 0;
+        double a;
+        double b;
+
+
 
         while (opModeIsActive()) {
             HuskyLens.Block[] blocks = huskyLens.blocks();
+
 
             // Keep track of how many of your 3 colors are visible
             int ID1 = 0;
             int ID2  = 0;
             int ID3 = 0;
 
-            double yellowY = 0;
-            double dy = 0;
-
             for (HuskyLens.Block block : blocks) {
+                double sideLength = expectedSide(block.y);
+                double bottomLength = expectedSide(block.y);
                 int ballArea = block.width * block.height;
 
                 // Separate the telemetry logic by the specific ID numbers you trained
@@ -54,12 +59,19 @@ public class HuskyLensTeleOp extends LinearOpMode {
                     telemetry.addData("   AREA", ballArea);
                 }
                 else if (block.id == 3) {
-                    ID3++;
+                    //calculate ID3
+                    if (sideLength >= 0.2) {
+                        a = Math.ceil(sideLength);
+                        b = Math.ceil(bottomLength);
+                        ID3 += Math.max((int) a, (int) b);
+                    }
+                    else {
+                        ID3++;
+                    }
                     telemetry.addLine("[ID 3] Block #" + ID3);
                     telemetry.addData("   Size", "W: %d | H: %d | pos: (%d, %d)", block.width, block.height, block.x, block.y);
                     telemetry.addData("   AREA", ballArea);
-                    dy = block.y - yellowY;
-                    yellowY = block.y;
+
                 }
 
                 // Summary data at the bottom of the screen
@@ -69,16 +81,9 @@ public class HuskyLensTeleOp extends LinearOpMode {
                 telemetry.addData("ID 2 Seen--Blue", ID2);
                 telemetry.addData("ID 3 Seen--Yellow", ID3);
                 sleep(10);
-                bottomRate = dy / timer.milliseconds();
                 timer.reset();
-                telemetry.addData("bottonRate", bottomRate);
                 telemetry.update();
             }
-            /* TODO: Here is the ball counting algorithm as of now:
-                * When a yellow ball pops into view, track the speed the lower bound of its bounding box moves down the screen (completed)
-                * When it goes out of view, assume the location of the bounding box and find the aspect ratio or area or something of the box
-                * This lets you keep track of the number of balls
-             */
         }
     }
 }
