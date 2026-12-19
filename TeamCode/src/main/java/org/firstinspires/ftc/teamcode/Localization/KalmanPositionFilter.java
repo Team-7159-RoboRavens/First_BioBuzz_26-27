@@ -256,31 +256,36 @@ public final class KalmanPositionFilter {
         covariance[8] += headingVariance;
     }
 
-    // A measurement of x alone (axis 0) or y alone (axis 1), e.g. touching a field wall, with this variance (square
-    // inches). Moves the heading too through the covariance. Returns the residual (measured - estimate) it used
-    public double correctAxis(int axis, double measured, double variance) {
-        if (!hasFieldPose || !isFinite(measured) || !(variance > 0)) {
-            return 0;
+    // One measurement of a mix of the pose, h = d(measured)/d(x, y, heading), e.g. a wall gap: (1, 0, lever) for the -x
+    // wall, where lever is how much the robot's corner moves toward the wall per radian it turns. residual = measured
+    // minus what the estimate says, variance in the measurement's units squared. Corrects the heading too when
+    // hHeading isn't 0, or through the x / heading covariance
+    public void correctScalar(double hX, double hY, double hHeading, double residual, double variance) {
+        if (!hasFieldPose || !isFinite(residual) || !(variance > 0)) {
+            return;
         }
-        int a = axis == 0 ? 0 : 1;
-        double r = measured - (a == 0 ? x : y);
-        double s = covariance[a * 4] + variance;
-        // K = P[:, a] / s, then x += K r and P -= K P[a, :]
-        double k0 = covariance[a] / s, k1 = covariance[3 + a] / s, k2 = covariance[6 + a] / s;
-        applyCorrection(x, y, k0 * r, k1 * r, k2 * r);
+        // P h^T, then K = P h^T / s, x += K r and P -= K (h P)
+        double ph0 = covariance[0] * hX + covariance[1] * hY + covariance[2] * hHeading;
+        double ph1 = covariance[3] * hX + covariance[4] * hY + covariance[5] * hHeading;
+        double ph2 = covariance[6] * hX + covariance[7] * hY + covariance[8] * hHeading;
+        double s = hX * ph0 + hY * ph1 + hHeading * ph2 + variance;
+        double k0 = ph0 / s, k1 = ph1 / s, k2 = ph2 / s;
+        applyCorrection(x, y, k0 * residual, k1 * residual, k2 * residual);
         double[] k = {k0, k1, k2};
-        double[] row = {covariance[a * 3], covariance[a * 3 + 1], covariance[a * 3 + 2]};
+        double[] hp = {ph0, ph1, ph2};  // h P is the transpose of P h^T (P is symmetric)
         for (int i = 0; i < 3; i++) {
             for (int j = 0; j < 3; j++) {
-                covariance[i * 3 + j] -= k[i] * row[j];
+                covariance[i * 3 + j] -= k[i] * hp[j];
             }
         }
-        return r;
     }
 
-    // Variance of x (axis 0) or y (axis 1) alone, square inches
-    public double getAxisVariance(int axis) {
-        return covariance[axis == 0 ? 0 : 4];
+    // Variance of the estimate's h . (x, y, heading), the same h as correctScalar()
+    public double getScalarVariance(double hX, double hY, double hHeading) {
+        double[] p = covariance;
+        return hX * (p[0] * hX + p[1] * hY + p[2] * hHeading)
+                + hY * (p[3] * hX + p[4] * hY + p[5] * hHeading)
+                + hHeading * (p[6] * hX + p[7] * hY + p[8] * hHeading);
     }
 
     // 1 sigma of the position estimate, inches (the larger of x and y)

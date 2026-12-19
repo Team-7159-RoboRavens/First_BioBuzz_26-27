@@ -1194,7 +1194,9 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 }
                 // Frames from far away, from one tag, or taken while moving or turning count for less
                 positionVariance = KalmanPositionFilter.limelightPositionVariance(limelightPosition.lastTagDistanceInches,
-                        limelightPosition.lastSingleTag, Math.hypot(velX, velY));
+                        limelightPosition.lastSingleTag, Math.hypot(velX, velY))
+                        // Tags of a tipping HIVE: placed at its measured angle, but less sure
+                        + limelightPosition.lastExtraVariance;
                 headingVariance = KalmanPositionFilter.limelightHeadingVariance(limelightPosition.lastTagDistanceInches,
                         limelightPosition.lastSingleTag, turnRate);
                 if (!limelightPosition.lastHeadingFromTags) {
@@ -1372,13 +1374,13 @@ public class         WorkingBotButtonMap extends PinpointBM {
         return Double.NaN;
     }
 
-    // A measurement of field x (axis 0) or y (axis 1) alone, e.g. from touching a wall
-    protected void correctPoseAxis(int axis, double measured, double variance) {
-        positionFilter.correctAxis(axis, measured, variance);
+    // A measurement of h . (x, y, heading), e.g. a wall gap from touching a wall (KalmanPositionFilter.correctScalar)
+    protected void correctPoseScalar(double hX, double hY, double hHeading, double residual, double variance) {
+        positionFilter.correctScalar(hX, hY, hHeading, residual, variance);
     }
 
-    protected double getPoseAxisVariance(int axis) {
-        return positionFilter.getAxisVariance(axis);
+    protected double getPoseScalarVariance(double hX, double hY, double hHeading) {
+        return positionFilter.getScalarVariance(hX, hY, hHeading);
     }
 
     // g1 x switches the right bumper between intake only and intake or back. Cayden teleop: always intake or back

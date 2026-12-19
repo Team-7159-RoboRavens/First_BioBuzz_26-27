@@ -1814,7 +1814,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             avoidWalls(fieldPower, rotate, h, flowerDown, now);
         }
         if (WALL_CONTACT_LEARN) {
-            detectWallContact(x, y, flowerDown, fieldPower[0], fieldPower[1], now);
+            detectWallContact(x, y, h, flowerDown, fieldPower[0], fieldPower[1], now);
         }
         return fieldPower[0] != fx || fieldPower[1] != fy;
     }
@@ -1967,7 +1967,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     }
 
     // Pushed against a wall (power toward it, not moving): moves the pose there and learns where the wall is
-    private void detectWallContact(double x, double y, boolean flowerDown, double px, double py, double now) {
+    private void detectWallContact(double x, double y, double h, boolean flowerDown, double px, double py,
+                                   double now) {
         double vx = getVelX(), vy = getVelY();
         for (int i = 0; i < 4; i++) {
             double powerToward = i == 0 ? -px : i == 1 ? px : i == 2 ? -py : py;
@@ -1979,17 +1980,40 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             if (!wallContact.update(i, powerToward, speedToward, getTurnRate(), wallGap[i], now)) {
                 continue;
             }
-            int axis = i < 2 ? 0 : 1;
-            double outward = i == 0 || i == 2 ? -1 : 1;
+            // The gap depends on the heading too (a turned robot touches with a corner), so the measurement is
+            // gap = +-x (or y) + slope * heading: heading uncertainty counts and the contact can fix the heading
+            double inward = i == 0 || i == 2 ? 1 : -1;
+            double hX = i < 2 ? inward : 0, hY = i < 2 ? 0 : inward;
+            double slope = wallGapHeadingSlope(i, x, y, h);
             double gap = wallGap[i];
-            double variance = WallContact.learn(i, gap, getPoseAxisVariance(axis));
-            correctPoseAxis(axis, (axis == 0 ? x : y) + outward * gap, variance);
+            double poseVariance = getPoseScalarVariance(hX, hY, slope);
+            boolean first = wallContact.isFirstOfPush(i);
+            double variance = first ? WallContact.learn(i, gap, poseVariance)
+                    : wallContact.repeatVariance(i, poseVariance);
+            if (Double.isNaN(variance)) {
+                continue;
+            }
+            // Touching = the real gap is 0
+            correctPoseScalar(hX, hY, slope, -gap, variance);
+            wallContact.setVarianceAfter(i, getPoseScalarVariance(hX, hY, slope));
             lastContact = String.format(java.util.Locale.US, "%s wall, pose was %.1f in off", WALL_NAMES[i], gap);
             android.util.Log.i("WallContact", String.format(java.util.Locale.US,
-                    "%s wall at (%.1f, %.1f): gap %.2f in, wall shift now %.2f +- %.2f in", WALL_NAMES[i], x, y, gap,
-                    WallContact.getShift(i), WallContact.getShiftSigma(i)));
+                    "%s wall %s at (%.1f, %.1f, %.0f deg): gap %.2f in +- %.2f, wall shift now %.2f +- %.2f in",
+                    WALL_NAMES[i], first ? "contact" : "repeat", x, y, Math.toDegrees(h), gap,
+                    Math.sqrt(poseVariance), WallContact.getShift(i), WallContact.getShiftSigma(i)));
         }
     }
+
+    // d(gap to wall i) / d(heading), inches per radian, flower up: how far the touching corner moves toward the wall
+    // per radian of turn (about 0 with the side flat on the wall, up to a half length / width when turned)
+    private double wallGapHeadingSlope(int wall, double x, double y, double h) {
+        final double d = 0.01;
+        nominalWallGaps(x, y, h + d, false, slopeGaps);
+        double plus = slopeGaps[wall];
+        nominalWallGaps(x, y, h - d, false, slopeGaps);
+        return (plus - slopeGaps[wall]) / (2 * d);
+    }
+    private final double[] slopeGaps = new double[4];
 
     private static final String[] WALL_NAMES = {"-x", "+x", "-y", "+y"};
     // Intake heading that faces each wall

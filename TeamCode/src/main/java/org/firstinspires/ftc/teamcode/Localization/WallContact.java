@@ -2,8 +2,10 @@ package org.firstinspires.ftc.teamcode.Localization;
 
 // Notices when the robot is pushed against a field wall and works out where that wall really is.
 // No drive encoders (their speeds log 0), so contact = power toward the wall but the pods show it not moving that way.
-// Each contact splits the miss between the pose and the wall by how sure each is: the pose part goes to the Kalman
-// filter, the wall part is learned per wall (walls flex and fields aren't built exactly to size).
+// The first contact of a push splits the miss between the pose and the wall by how sure each is: the pose part goes
+// to the Kalman filter, the wall part is learned per wall (walls flex and fields aren't built exactly to size).
+// Repeats while still pushed only take out the odometry drift since the last one: same wall, same flex, so treating
+// them as new measurements made the pose and the wall look far surer than they are.
 // Walls: 0 = -x, 1 = +x, 2 = -y, 3 = +y
 public final class WallContact {
     // ---------------- Tuning ----------------
@@ -33,6 +35,10 @@ public final class WallContact {
     private final double[] lastMeasured = {Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY,
             Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY};
     private final boolean[] touching = new boolean[4];
+    // Whether the contact update() just reported is the first of this push
+    private final boolean[] firstOfPush = new boolean[4];
+    // Variance of the pose's gap to the wall right after the last correction of this push, square inches
+    private final double[] varianceAfter = {Double.NaN, Double.NaN, Double.NaN, Double.NaN};
 
     // Outward shift of a wall, inches: add it to a gap worked out from the field drawing
     public static double getShift(int wall) {
@@ -70,8 +76,7 @@ public final class WallContact {
         boolean pressed = powerToward >= CONTACT_MIN_POWER && speedToward <= CONTACT_MAX_SPEED
                 && Math.abs(Math.toDegrees(turnRate)) <= CONTACT_MAX_TURN_DPS && Math.abs(gap) <= CONTACT_MAX_GAP;
         if (!pressed) {
-            pressedSince[wall] = Double.NaN;
-            touching[wall] = false;
+            clear(wall);
             return false;
         }
         if (Double.isNaN(pressedSince[wall])) {
@@ -84,9 +89,40 @@ public final class WallContact {
         touching[wall] = true;
         if (first || now - lastMeasured[wall] >= REPEAT_SECONDS) {
             lastMeasured[wall] = now;
+            firstOfPush[wall] = first;
             return true;
         }
         return false;
+    }
+
+    // The contact update() just reported is the first of this push (learn the wall) rather than a repeat
+    public boolean isFirstOfPush(int wall) {
+        return firstOfPush[wall];
+    }
+
+    /**
+     * Variance to give a repeat contact's pose measurement so that it only takes out the drift since the last
+     * correction of this push (Kalman gain drift / (drift + FLEX_SIGMA^2)), or NaN to skip it: nothing drifted, or
+     * the Limelight has made the pose surer since.
+     *
+     * @param poseVariance variance of the pose's gap to the wall now
+     */
+    public double repeatVariance(int wall, double poseVariance) {
+        double before = varianceAfter[wall];
+        if (Double.isNaN(before)) {
+            return Double.NaN;
+        }
+        double drift = poseVariance - before;
+        if (drift < 1e-4) {
+            varianceAfter[wall] = Math.min(before, poseVariance);
+            return Double.NaN;
+        }
+        return poseVariance * FLEX_SIGMA * FLEX_SIGMA / drift;
+    }
+
+    // Variance of the pose's gap to the wall right after this push's correction
+    public void setVarianceAfter(int wall, double poseVariance) {
+        varianceAfter[wall] = poseVariance;
     }
 
     // Pushed against this wall right now (past CONTACT_TIME)
@@ -97,11 +133,12 @@ public final class WallContact {
     public void clear(int wall) {
         pressedSince[wall] = Double.NaN;
         touching[wall] = false;
+        varianceAfter[wall] = Double.NaN;
     }
 
     /**
-     * One contact with a gap of gap inches (shift included) while the pose's variance along that axis is
-     * poseVariance. Learns the wall's share of the miss and returns the variance to give the pose measurement
+     * First contact of a push with a gap of gap inches (shift included) while the variance of the pose's gap to the
+     * wall (heading included) is poseVariance. Learns the wall's share of the miss and returns the variance to give the pose measurement
      * (the robot is really gap inches farther out than the pose says, give or take that).
      */
     public static double learn(int wall, double gap, double poseVariance) {

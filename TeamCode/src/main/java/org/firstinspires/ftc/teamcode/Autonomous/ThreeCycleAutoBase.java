@@ -296,8 +296,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Park wall pickup (ExtraLoadWall)
     protected static final double EXTRA_PICKUP_TIME = 0.5;
     // At the extra load flower and the volley 3 flower from arrival, shake included. 2026-12-12: 1.2 -> 1.05 -> 0.65
-    // 2026-12-13: 0.65 -> 0.95
-    protected static final double EXTRA_FLOWER_TIME = 0.95;
+    // 2026-12-13: 0.65 -> 0.95. 2026-12-19: 0.95 -> 0.85, the flower press (FLOWER_PRESS_) now gets it to the wall
+    protected static final double EXTRA_FLOWER_TIME = 0.85;
     // Leaving a flower the intake keeps running this long into the drive away (no longer wait at the flower)
     protected static final double INTAKE_TAIL_TIME = 0.5;
     // Leaving the garden flower: intake off this far into the drive, the preload ends at GARDEN_PRELOAD_END

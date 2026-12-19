@@ -238,6 +238,12 @@ public abstract class calculatePosition {
     // From the last getPosition(), for the teleop log: tags in the frame, how many weren't HIVE ids (30-45), how many
     // were dropped because their CELL looked like it was moving, and how many gave a camera height that was off
     public int lastTagCount = 0, lastOtherIdTags = 0, lastMovingTags = 0, lastBadHeightTags = 0;
+    // From the last getPosition(): tags used at a part tipped CELL's real spot instead of its resting spot, and the
+    // extra position variance (square inches) to add for them (MOVING_TAG_SIGMA_IN times the share of such tags)
+    public int lastTippingTags = 0;
+    public double lastExtraVariance = 0;
+    // Rocker angle of each HIVE (red, blue) from the last getPosition(), degrees: +30 = its +y CELL resting up, NaN = no tags
+    public final double[] lastHiveTiltDeg = {Double.NaN, Double.NaN};
     // The fail code of the last getPosition() ({0} to {3} below), -1 = it gave a position
     public int lastFailCode = -1;
 
@@ -256,6 +262,10 @@ public abstract class calculatePosition {
         lastOtherIdTags = 0;
         lastMovingTags = 0;
         lastBadHeightTags = 0;
+        lastTippingTags = 0;
+        lastExtraVariance = 0;
+        lastHiveTiltDeg[0] = Double.NaN;
+        lastHiveTiltDeg[1] = Double.NaN;
         List<LLResultTypes.FiducialResult> limelightResults = limelight.getFiducialResults();
         if (limelightResults == null){
             return new double[]{0};
@@ -263,6 +273,26 @@ public abstract class calculatePosition {
         lastTagCount = limelightResults.size();
         if (limelightResults.isEmpty()) {
             return new double[]{1};
+        }
+        // Each HIVE's rocker angle from the heights of all its visible tags (both CELLs), nearer tags count for more
+        double[] tiltSum = hiveTiltSum, tiltWeight = hiveTiltWeight;
+        tiltSum[0] = tiltSum[1] = tiltWeight[0] = tiltWeight[1] = 0;
+        for (LLResultTypes.FiducialResult tag : limelightResults) {
+            int id = tag.getFiducialId();
+            double cellTilt = isHiveTag(id) ? measuredCellTilt(tag) : Double.NaN;
+            if (Double.isNaN(cellTilt)) {
+                continue;
+            }
+            Position p = tag.getTargetPoseCameraSpace().getPosition();
+            double w = 1 / Math.max(0.25, p.x * p.x + p.y * p.y + p.z * p.z);
+            int hive = getHive(id);
+            tiltSum[hive] += w * getCellSide(id) * cellTilt;
+            tiltWeight[hive] += w;
+        }
+        for (int hive = 0; hive < 2; hive++) {
+            if (tiltWeight[hive] > 0) {
+                lastHiveTiltDeg[hive] = Math.toDegrees(tiltSum[hive] / tiltWeight[hive]);
+            }
         }
         // Cluster points: tag seen from the level camera (forward, left) and the tag on the field (x, y)
         int clusterCount = 0;
@@ -280,12 +310,22 @@ public abstract class calculatePosition {
                 lastOtherIdTags++;
                 continue;
             }
-            int heightState = getTagHeightState(tag);
-            if (heightState == 0) {
+            // Tilt of this tag's CELL (+30 deg resting up, -30 resting down) from its HIVE's rocker angle
+            double hiveTilt = Math.toRadians(lastHiveTiltDeg[getHive(id)]);
+            if (Double.isNaN(measuredCellTilt(tag)) || Math.abs(hiveTilt) < Math.toRadians(TIPPING_MIN_TILT_DEG)) {
+                // Bad height, or the HIVE is in the middle of its swing (fast, blurred): not used
                 countFail1++;
                 continue;
             }
-            boolean cellUp = heightState == 2;
+            double cellTilt = getCellSide(id) * hiveTilt;
+            boolean tipping = Math.abs(hiveTilt) < Math.toRadians(RESTING_MIN_TILT_DEG);
+            if (!tipping) {
+                // Close to resting: the resting spot (the HIVE stop) beats a tilt from a slightly noisy height
+                cellTilt = Math.copySign(Math.toRadians(HIVE_TILT), cellTilt);
+            } else {
+                lastTippingTags++;
+            }
+            double tagY = getTagFieldY(id, cellTilt);
             Pose3D tagPoseCamera = tag.getTargetPoseCameraSpace();
             if (tagPoseCamera != null) {
                 Position p = tagPoseCamera.getPosition();
@@ -296,10 +336,10 @@ public abstract class calculatePosition {
                 clusterSeenForward[clusterCount] = forward;
                 clusterSeenLeft[clusterCount] = -p.x;
                 clusterFieldX[clusterCount] = getTagFieldX(id);
-                clusterFieldY[clusterCount] = getTagFieldY(id, cellUp);
+                clusterFieldY[clusterCount] = tagY;
                 clusterCount++;
             }
-            if (!getExpectedCoordinate(tag, cellUp)) {
+            if (!getExpectedCoordinate(tag, tagY, cellTilt)) {
                 countFail2++;
                 continue;
             }
@@ -311,6 +351,9 @@ public abstract class calculatePosition {
         }
         lastMovingTags = countFail1;
         lastBadHeightTags = countFail2;
+        if (clusterCount > 0 && lastTippingTags > 0) {
+            lastExtraVariance = MOVING_TAG_SIGMA_IN * MOVING_TAG_SIGMA_IN * Math.min(1.0, (double) lastTippingTags / clusterCount);
+        }
         if (telemetry != null) {
             telemetry.addData("caculate Position Fail Count 1: ", countFail1);
             telemetry.addData("caculate Position Fail Count 2: ", countFail2);
@@ -505,8 +548,9 @@ public abstract class calculatePosition {
     }
 
     //puts the expected {x, y, heading} of the limelight on the field based on a specific april tag in expectedCoordinate,
-    //returns false if the pose is unavailable. cellUp is true if the CELL this tag is on is the raised CELL of its HIVE
-    private boolean getExpectedCoordinate(LLResultTypes.FiducialResult tag, boolean cellUp){
+    //returns false if the pose is unavailable. tagY is the tag's field y and cellTilt its CELL's tilt (radians, +30 deg
+    //resting up, -30 resting down)
+    private boolean getExpectedCoordinate(LLResultTypes.FiducialResult tag, double tagY, double cellTilt){
         // Camera position in the tag's coordinate system (Limelight "target space"):
         // X is to the right when looking at the tag, Y is toward the bottom edge of the tag, Z points straight out of the tag face.
         Pose3D cameraPoseTag = tag.getCameraPoseTargetSpace();
@@ -523,14 +567,13 @@ public abstract class calculatePosition {
 
         int id = tag.getFiducialId();
         double tagX = getTagFieldX(id);
-        double tagY = getTagFieldY(id, cellUp);
-        double tagZ = cellUp ? TAG_HEIGHT_HIGH_STATE : TAG_HEIGHT_LOW_STATE;
+        double tagZ = getTagHeightAtTilt(cellTilt);
 
         // Directions of the tag's axes on the field. "side" is +1 for the CELL away from the audience and -1 for the
         // audience CELL, and tilt is how far the outer end of the CELL is raised (+30 deg up, -30 deg down).
         double side = getCellSide(id);
-        double tiltSin = cellUp ? TILT_UP_SIN : TILT_DOWN_SIN;
-        double tiltCos = cellUp ? TILT_UP_COS : TILT_DOWN_COS;
+        double tiltSin = Math.sin(cellTilt);
+        double tiltCos = Math.cos(cellTilt);
         // Z: out of the tag face, which is the bottom of the CELL (mostly down, leaning outward when up / inward when down)
         double outY = side * tiltSin;
         double outZ = -tiltCos;
@@ -594,16 +637,56 @@ public abstract class calculatePosition {
     final double TAG_HEIGHT_HIGH_STATE = PIVOT_HEIGHT
             + TAG_ALONG_HIVE * Math.sin(Math.toRadians(HIVE_TILT)) - TAG_BELOW_PIVOT * Math.cos(Math.toRadians(HIVE_TILT));
 
-    // Trig of the HIVE tilt for a raised / lowered CELL, worked out once instead of per tag
-    private final double TILT_UP_SIN = Math.sin(Math.toRadians(HIVE_TILT));
-    private final double TILT_UP_COS = Math.cos(Math.toRadians(HIVE_TILT));
-    private final double TILT_DOWN_SIN = Math.sin(-Math.toRadians(HIVE_TILT));
-    private final double TILT_DOWN_COS = Math.cos(-Math.toRadians(HIVE_TILT));
-    // How far the tags sit from the center line when their CELL is up / down, before the side sign
-    private final double TAG_ALONG_UP = TAG_ALONG_HIVE * Math.cos(Math.toRadians(HIVE_TILT))
-            + TAG_BELOW_PIVOT * Math.sin(Math.toRadians(HIVE_TILT));
-    private final double TAG_ALONG_DOWN = TAG_ALONG_HIVE * Math.cos(Math.toRadians(HIVE_TILT))
-            + (-TAG_BELOW_PIVOT) * Math.sin(Math.toRadians(HIVE_TILT));
+    // ---------------- Tipping HIVE ----------------
+    // A CELL that has started to tip is still within ACCEPTABLE_OFFSET (~6 in) of its resting height until the HIVE is
+    // almost level, so positions used to put its tags at the resting spot: up to ~1.2 in off in y. 12-04..12-18 teleop
+    // logs, 0.6 s before a "CELL moving" frame: Limelight y off by -0.67 in median, 41% of frames over 1.5 in (0.4 in
+    // sd otherwise); 0.6 s after (landing, bounce): y sd 2.0 in. Now the HIVE's rocker angle comes from its tags'
+    // heights and the tags are put where that angle puts them.
+    // Rocker angle (deg) at or over which a HIVE counts as resting (tags at the resting spot): 25 deg = 1.1 in under
+    // the resting height
+    public static double RESTING_MIN_TILT_DEG = 25;
+    // Under this the HIVE is mid swing (fast, blurred) and its tags are not used for the position
+    public static double TIPPING_MIN_TILT_DEG = 10;
+    // Extra position noise (1 sigma, inches) of a pose from tags of a tipping HIVE (height noise, swing during exposure)
+    public static double MOVING_TAG_SIGMA_IN = 1.0;
+    // Tag center from the pivot as a radius and an angle: height = PIVOT_HEIGHT + TAG_RADIUS sin(tilt - TAG_ANGLE)
+    private final double TAG_RADIUS = Math.hypot(TAG_ALONG_HIVE, TAG_BELOW_PIVOT);
+    private final double TAG_ANGLE = Math.atan2(TAG_BELOW_PIVOT, TAG_ALONG_HIVE);
+    private final double[] hiveTiltSum = new double[2];
+    private final double[] hiveTiltWeight = new double[2];
+
+    // 0 for the red HIVE (tags 30-37), 1 for blue (38-45)
+    private int getHive(int id) {
+        return id <= 37 ? 0 : 1;
+    }
+
+    // Tilt of this tag's CELL (radians, +30 deg resting up, -30 resting down) from the tag's measured height, or NaN
+    // if the height is outside what the HIVE can reach (a bad solve)
+    private double measuredCellTilt(LLResultTypes.FiducialResult tag) {
+        Pose3D pose = tag.getTargetPoseCameraSpace();
+        if (pose == null) {
+            return Double.NaN;
+        }
+        double height = getMeasuredTagHeight(pose.getPosition());
+        if (height > TAG_HEIGHT_HIGH_STATE + ACCEPTABLE_OFFSET || height < TAG_HEIGHT_LOW_STATE - ACCEPTABLE_OFFSET) {
+            return Double.NaN;
+        }
+        double sin = Math.max(-1, Math.min(1, (height - PIVOT_HEIGHT) / TAG_RADIUS));
+        double limit = Math.toRadians(HIVE_TILT);
+        return Math.max(-limit, Math.min(limit, TAG_ANGLE + Math.asin(sin)));
+    }
+
+    // Tag center height above the floor for a CELL tilt (radians, +30 deg resting up)
+    private double getTagHeightAtTilt(double cellTilt) {
+        return PIVOT_HEIGHT + TAG_ALONG_HIVE * Math.sin(cellTilt) - TAG_BELOW_PIVOT * Math.cos(cellTilt);
+    }
+
+    // Tag center height above the floor from where the camera sees it (camera X right, Y down, Z out of the lens)
+    private double getMeasuredTagHeight(Position tagInCamera) {
+        // The camera is tilted up by LIMELIGHT_PITCH, so straight up is a mix of the camera's -Y and +Z
+        return LIMELIGHT_HEIGHT - tagInCamera.y * LIMELIGHT_PITCH_COS + tagInCamera.z * LIMELIGHT_PITCH_SIN;
+    }
 
     //+1 for the CELL on the side of the field away from the audience, -1 for the audience side CELL
     private double getCellSide(int id) {
@@ -647,9 +730,10 @@ public abstract class calculatePosition {
         }
     }
 
-    //distance of the tag from the center line toward/away from the audience; the raised CELL's tags sit a little further out
-    private double getTagFieldY(int id, boolean cellUp) {
-        return getCellSide(id) * (cellUp ? TAG_ALONG_UP : TAG_ALONG_DOWN);
+    //distance of the tag from the center line toward/away from the audience for its CELL's tilt (radians, +30 deg
+    //resting up); the raised CELL's tags sit a little further out
+    private double getTagFieldY(int id, double cellTilt) {
+        return getCellSide(id) * (TAG_ALONG_HIVE * Math.cos(cellTilt) + TAG_BELOW_PIVOT * Math.sin(cellTilt));
     }
 
     //in meters how far above or below limeight can think the target is from a stable state
@@ -676,11 +760,7 @@ public abstract class calculatePosition {
         if (targetPoseRaw == null){
             return 0;
         }
-        Position rawPosition = targetPoseRaw.getPosition();
-
-        // The camera is tilted up by LIMELIGHT_PITCH, so straight up is a mix of the camera's -Y and +Z
-        double heightAboveCamera = -rawPosition.y * LIMELIGHT_PITCH_COS + rawPosition.z * LIMELIGHT_PITCH_SIN;
-        double calculatedTagFieldZ = LIMELIGHT_HEIGHT + heightAboveCamera;
+        double calculatedTagFieldZ = getMeasuredTagHeight(targetPoseRaw.getPosition());
 
         // Check which of the two stable states the measurement is closer to
         double distanceToLowState = Math.abs(calculatedTagFieldZ - TAG_HEIGHT_LOW_STATE);
