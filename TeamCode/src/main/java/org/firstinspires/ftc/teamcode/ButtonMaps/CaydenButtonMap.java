@@ -10,6 +10,7 @@ import org.firstinspires.ftc.teamcode.Autonomous.SimpleParkBase;
 import org.firstinspires.ftc.teamcode.Autonomous.ThreeCycleBlueBase;
 import org.firstinspires.ftc.teamcode.Autonomous.ThreeCycleRedBase;
 import org.firstinspires.ftc.teamcode.Localization.KalmanPositionFilter;
+import org.firstinspires.ftc.teamcode.Localization.WallContact;
 import org.firstinspires.ftc.teamcode.Robot;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 
@@ -22,10 +23,13 @@ import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 // g1 a = drive to the same spot mirrored across the HIVE's tipping axis (y = 72). Drives go under the HIVE's middle
 //   (UNDER_HIVE) or round it, whichever is faster.
 // Any g1 stick, trigger or right bumper ends a dpad / a drive, a new press replaces it.
-// g1 left bumper or left stick button = intake in (no flower turn in this teleop). g1 x does nothing (right bumper
-//   always turns the intake or the back, whichever is closer: a fast turn that stops a little short, see RB_).
-// Driving by hand brakes for the field walls (not the HIVE), and turning by hand next to a wall pushes off it just
-// enough for the corners to clear, then back. See the wall braking settings
+// g1 left bumper or left stick button = intake in (no flower turn in this teleop). Right bumper always turns the
+//   intake or the back, whichever is closer: a fast turn that stops a little short, see RB_.
+// Driving by hand brakes for the field walls (not the HIVE) but always creeps on into a wall it is pushed toward, and
+// turning by hand next to a wall pushes off it just enough for the corners to clear, then back. See the wall braking
+// settings. g1 y turns this on / off (starts as WALL_BRAKE). Driving into a corner it turns to face the end wall with
+// the intake, side kept on the wall it slides along (CORNER_); g1 x turns that on / off (off with g1 y too).
+// Pushing into a wall corrects the pose and learns where that wall is (WallContact)
 // g2 right stick click = drive to a flower: the one the stick points at (like g1's dpad), or the nearest one with the
 //   stick centered. g2 left stick click with the stick on a diagonal = that g1 dpad diagonal's shoot spot drive.
 //   While g2 keeps that stick off center, g1 can't take the drive over.
@@ -84,6 +88,20 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double DRIVE_TURN_MAX_DPS = 270;
     // Most turn power while more than DRIVE_SETTLE_DISTANCE from the end, so the drive keeps power to brake
     public static double DRIVE_TURN_MAX_POWER = 0.5;
+    // True = the heading along the way is planned when a drive starts (planHeading): which way to turn and where,
+    // for the least time. So it turns while slow at the ends and drives front or back first where it is fast, and
+    // keeps the robot (flower included) HIVE_CORNER_CLEARANCE off the HIVE base corners. 2026-12-18 logs: the even
+    // turn the short way had the robot sideways mid-drive at full speed (strafe more than forward on most long
+    // drives), and turned it across the passage under the HIVE, where a front corner hit the base.
+    // False = the even turn the short way (also used when the end heading is free)
+    public static boolean PLAN_HEADING = true;
+    // Plan steps: path inches and heading degrees. Turns of up to 360 deg either way are tried
+    public static double PLAN_STEP = 3;
+    public static double PLAN_HEADING_STEP_DEG = 5;
+    // Follows the plan's heading this many seconds ahead of where it is (at least DRIVE_TURN_REF_SPEED x it while slow)
+    public static double PLAN_LEAD = 0.2;
+    // Seconds added per inch inside HIVE_CORNER_CLEARANCE, so a heading that hits only wins when nothing else clears
+    public static double PLAN_CORNER_PENALTY = 5;
     // A path gives up after this many seconds plus its length / this speed
     public static double DRIVE_TIMEOUT_BASE = 1.5;
     public static double DRIVE_TIMEOUT_SPEED = 25;
@@ -112,9 +130,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // ---------------- Tuning: keeping clear of the HIVE ----------------
     // HIVE frame from the field CAD (feet included), Pedro inches
     public static double HIVE_MIN_X = 47.2, HIVE_MAX_X = 96.8, HIVE_MIN_Y = 52.7, HIVE_MAX_Y = 91.3;
-    // Robot center stays this far out from it (corner 13.6 in from the center, 16.6 with the flower down). Corner
-    // curves are made of steps this many degrees
-    public static double HIVE_CLEARANCE = 16;
+    // Robot center stays this far out from it (corner 13.6 in from the center, 16.3 with the flower down). Corner
+    // curves are made of steps this many degrees. 2026-12-18: 16 -> 18, the flower intake hit the base corners
+    public static double HIVE_CLEARANCE = 18;
     public static double HIVE_CURVE_STEP_DEG = 15;
     // Ways around it tried: round corners this much further out (wider = faster corners, longer path), plus sharp
     // square corners. The one with the shortest estimated time wins
@@ -129,6 +147,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // the HIVE, whichever is faster). False = drives around the whole HIVE
     public static boolean UNDER_HIVE = true;
     public static double UNDER_HIVE_MIN_X = 62, UNDER_HIVE_MAX_X = 82;
+    // The whole robot (lowered flower included on flower drives) stays this far from the four corners of the HIVE
+    // box while the heading is planned (PLAN_HEADING). In the passage that means driving lengthwise near its ends
+    public static double HIVE_CORNER_CLEARANCE = 3;
 
     // ---------------- Tuning: flower pickup ----------------
     // Spot in front of the flower, straight behind the pickup pose. At 6 in the lowered intake is about 6 in short of
@@ -149,6 +170,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double STALL_DISTANCE = 2.5;
     public static double STALL_SPEED = 2;
     public static double STALL_MIN_TIME = 0.4;
+    // 2026-12-19: past the pickup pose (not already stalled there) it keeps driving forward at FLOWER_PRESS_POWER
+    // until the pods show it under FLOWER_CONTACT_SPEED for FLOWER_CONTACT_TIME (touching), at most
+    // FLOWER_PRESS_TIMEOUT s or FLOWER_PRESS_MAX_TRAVEL in, so a pose that is a little off doesn't leave it short.
+    // The shake and the wait after push forward with FLOWER_HOLD_POWER so it stays touching
+    public static double FLOWER_PRESS_POWER = 0.3;
+    public static double FLOWER_CONTACT_SPEED = 1.5;
+    public static double FLOWER_CONTACT_TIME = 0.1;
+    public static double FLOWER_PRESS_TIMEOUT = 0.8;
+    public static double FLOWER_PRESS_MAX_TRAVEL = 6;
+    public static double FLOWER_HOLD_POWER = 0.12;
     // One shake like the autos: this far to the robot's right and back, each move at most this long, power per inch
     public static double SHAKE_DISTANCE = 3;
     public static double SHAKE_MOVE_TIMEOUT = 0.25;
@@ -178,9 +209,48 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double WALL_EXTRA = 0.2;
     // Loop and reading delay, seconds of travel added to the stopping distance
     public static double WALL_LATENCY = 0.05;
-    // Power per in/s faster toward the wall than it can still stop from, and the most reverse power used to brake
-    public static double WALL_KV = 0.02;
-    public static double WALL_MAX_REVERSE = 0.4;
+    // 2026-12-19: plans to stop at this deceleration (in/s^2), and brakes with reverse power to keep to it. Was the
+    // Pedro coast curve with a little forward power left on, which stops much slower: 2026-12-14..18 Cayden logs
+    // (forward / back) slowed ~150 in/s^2 at 0 power (15-40 in/s), ~215 at -0.4, only 20-50 at +0.2, so it hit
+    // walls at 25-43 in/s. Raise it if it slows too early, lower it if it still hits
+    public static double WALL_DECEL = 110;
+    // Power cap = the plan's speed as power (+ WALL_KV_UP per in/s under it), fading to 0 within WALL_BRAKE_BAND in/s
+    // of the plan; over the plan reverse power WALL_KV per in/s over, at most WALL_MAX_REVERSE. Offline sim with the
+    // logged decelerations and 50 ms delay: reaches the wall at 5-8 in/s from 30-60 in/s (old: 16-21); WALL_KV_UP 0.03
+    // sped back up near the wall (12-13 in/s)
+    public static double WALL_BRAKE_BAND = 8;
+    public static double WALL_KV = 0.03;
+    public static double WALL_KV_UP = 0;
+    public static double WALL_MAX_REVERSE = 0.5;
+    // Pushing toward a wall slower than this (in/s) it never cuts the power under WALL_CREEP_POWER (forward power,
+    // more when sideways, at most WALL_CREEP_MAX), so it always gets to the real wall even when the pose is off
+    public static double WALL_CREEP_SPEED = 8;
+    public static double WALL_CREEP_POWER = 0.15;
+    public static double WALL_CREEP_MAX = 0.3;
+    // Stick let go (or pulling back too little): still brakes for a wall it goes toward faster than this, in/s.
+    // 2026-12-18 154545 t=74.8 s coasted into the wall at 36 in/s
+    public static double WALL_COAST_BRAKE_SPEED = 5;
+    // Touching a wall (power toward it, not moving) corrects the pose and learns where that wall is (WallContact).
+    // Not with the flower down (it may be touching a flower, not the wall)
+    public static boolean WALL_CONTACT_LEARN = true;
+
+    // ---------------- Tuning: corner turn (hand driving, part of wall avoid) ----------------
+    // Driving into a corner it turns by itself to face the end wall with the intake, side flat on the other wall.
+    // g1 x turns it on / off (starts as CORNER_TURN), g1 y (wall avoid off) turns it off too
+    public static boolean CORNER_TURN = true;
+    // Starts when the stick's part toward a wall is over CORNER_STICK with the robot within CORNER_END_GAP of it
+    // (robot edge, inches) and within CORNER_SIDE_GAP of the wall beside it. Ends when that part is under
+    // CORNER_STICK_END, the robot leaves, or it faces the end wall within CORNER_TOLERANCE_DEG
+    public static double CORNER_STICK = 0.3;
+    public static double CORNER_STICK_END = 0.15;
+    public static double CORNER_END_GAP = 18;
+    public static double CORNER_SIDE_GAP = 6;
+    public static double CORNER_TOLERANCE_DEG = 3;
+    // Most turn power for it, and the push toward the side wall while turning if it was touching it (gap under
+    // CORNER_HUG_GAP at the start). The turning push off keeps the corners from cutting in
+    public static double CORNER_TURN_MAX_POWER = 0.6;
+    public static double CORNER_HUG_POWER = 0.15;
+    public static double CORNER_HUG_GAP = 1.5;
     // A push toward a wall that starts this close to it (inches) doesn't brake for that wall. A push = the stick's
     // part toward that wall over WALL_PRESS, after it was under it for WALL_REPRESS_SECONDS
     public static double WALL_IGNORE_DISTANCE = 2;
@@ -240,7 +310,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static final Pose RED_LEFT_PARK = new Pose(13.0326, 121.3144, Math.toRadians(0));
     public static final Pose RED_RIGHT_PARK = new Pose(13.0326, 93.4393, Math.toRadians(0));
 
-    private enum Mode { NONE, TO_FLOWER, FLOWER_IN, FLOWER_SHAKE, FLOWER_HOLD, TO_SHOOT, SHOOT_HOLD,
+    private enum Mode { NONE, TO_FLOWER, FLOWER_IN, FLOWER_PRESS, FLOWER_SHAKE, FLOWER_HOLD, TO_SHOOT, SHOOT_HOLD,
         TO_MIRROR, TO_CORNER, CORNER_IN, CORNER_PUSH, TO_PARK, PARKED }
     private Mode mode = Mode.NONE;
     private String lastResult = "";
@@ -273,6 +343,11 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private double heldHeading = Double.NaN;
     // Speed limit at each path point from how sharp it turns there, in/s
     private double[] pathCap;
+    // Heading plan (planHeading, made on the path's first loop; null = none) and the heading counted on from the
+    // path's start without wrapping, so the plan's long way turns are followed
+    private double[] planS, planH;
+    private boolean planPending;
+    private double unwrappedHeading, lastHeading;
     // Aiming and shooting on the last part of a shoot drive
     private boolean shootAiming = false;
     private boolean aLast = false;
@@ -283,6 +358,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     // Flower: lowered at this time (NaN = not yet), shake center and step
     private double flowerLoweredAt = Double.NaN;
     private double flowerInStart;
+    // Press on into the flower: started at, from where, slow (touching) since (NaN = not)
+    private double pressStart, pressX, pressY, pressSlowSince = Double.NaN;
     private double shakeX, shakeY, shakeHeading, shakeStepStart;
     private int shakeStep;
     private double flowerTailUntil = Double.NEGATIVE_INFINITY;
@@ -312,6 +389,17 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private final double[] wallGap = new double[4];
     private final boolean[] wallIgnoreNow = new boolean[4];
     private boolean wallBraking = false, wallTurnPush = false;
+    // g1 y toggles wall braking, g1 x the corner turn. Last states start true so a press held over from init doesn't
+    // count
+    private boolean wallAvoid = WALL_BRAKE, yLast = true;
+    private boolean cornerTurnOn = CORNER_TURN, xLast = true;
+    // Corner turn: turning now, end wall (intake faces it), side wall (stays touching it if hug), done until reset
+    private boolean cornerActive = false, cornerHug = false, cornerTurnDone = false;
+    private int cornerEnd = -1, cornerSide = -1;
+    private final double[] cornerGap = new double[4];
+    // Wall contacts (corrects the pose, learns the walls)
+    private final WallContact wallContact = new WallContact();
+    private String lastContact = "";
     private final double[] futureGap = new double[4];
     private final double[] turnSpeed = new double[4];
     private final double[] wallCap = new double[4];
@@ -390,6 +478,12 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         return !caydenControls();
     }
 
+    // g1 x is the corner turn toggle here, not the right bumper's intake only toggle
+    @Override
+    protected boolean travelToggleEnabled() {
+        return !caydenControls();
+    }
+
     // ---------------- Dpad drives ----------------
 
     @Override
@@ -400,6 +494,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         boolean a = cayden && g1.a;
         boolean aPressed = a && !aLast;
         aLast = a;
+        boolean yHeld = cayden && g1.y;
+        if (yHeld && !yLast) {
+            wallAvoid = !wallAvoid;
+        }
+        yLast = yHeld;
+        boolean xHeld = cayden && g1.x;
+        if (xHeld && !xLast) {
+            cornerTurnOn = !cornerTurnOn;
+        }
+        xLast = xHeld;
         // g2 b: switches the park spot, and holds the park while pressed
         boolean bHeld = isG2BHeld();
         if (bHeld && !g2BLast) {
@@ -482,9 +586,44 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 double t = now - flowerInStart;
                 boolean stalled = t > STALL_MIN_TIME && Math.hypot(target.x() - x, target.y() - y) < STALL_DISTANCE
                         && speed < STALL_SPEED;
-                if (there || stalled || t > FLOWER_IN_TIMEOUT) {
+                if (stalled) {
+                    // Already pushed against it
                     startShake(x, y, now);
+                } else if (there || t > FLOWER_IN_TIMEOUT) {
+                    pressStart = now;
+                    pressX = x;
+                    pressY = y;
+                    pressSlowSince = Double.NaN;
+                    mode = Mode.FLOWER_PRESS;
                 }
+                break;
+            }
+            case FLOWER_PRESS: {
+                double c = Math.cos(target.heading()), s = Math.sin(target.heading());
+                double t = now - pressStart;
+                double forwardSpeed = getVelX() * c + getVelY() * s;
+                if (t > FLOWER_CONTACT_TIME && forwardSpeed < FLOWER_CONTACT_SPEED) {
+                    if (Double.isNaN(pressSlowSince)) pressSlowSince = now;
+                } else {
+                    pressSlowSince = Double.NaN;
+                }
+                boolean contact = !Double.isNaN(pressSlowSince) && now - pressSlowSince >= FLOWER_CONTACT_TIME;
+                double traveled = (x - pressX) * c + (y - pressY) * s;
+                if (contact || t > FLOWER_PRESS_TIMEOUT || traveled > FLOWER_PRESS_MAX_TRAVEL) {
+                    double past = (x - target.x()) * c + (y - target.y()) * s;
+                    android.util.Log.i("CaydenFlower", String.format(java.util.Locale.US,
+                            "press %s after %.2f s, %.1f in past the pickup pose", contact ? "touched"
+                                    : traveled > FLOWER_PRESS_MAX_TRAVEL ? "went too far" : "timed out", t, past));
+                    startShake(x, y, now);
+                    break;
+                }
+                // Forward, kept on the flower's line and heading
+                double left = -(x - target.x()) * s + (y - target.y()) * c;
+                double side = Math.max(-0.2, Math.min(0.2, -left * SHAKE_KP));
+                out[0] = c * FLOWER_PRESS_POWER - s * side;
+                out[1] = s * FLOWER_PRESS_POWER + c * side;
+                out[2] = getAimRotationPower(Math.IEEEremainder(target.heading() - h, 2 * Math.PI), 0,
+                        Math.toRadians(DRIVE_TURN_TOLERANCE_DEG));
                 break;
             }
             case FLOWER_SHAKE:
@@ -494,7 +633,9 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 }
                 break;
             case FLOWER_HOLD:
-                // Sits still with the intake on until the driver moves
+                // Pushes lightly into the flower with the intake on until the driver moves
+                out[0] = Math.cos(shakeHeading) * FLOWER_HOLD_POWER;
+                out[1] = Math.sin(shakeHeading) * FLOWER_HOLD_POWER;
                 break;
             case TO_SHOOT: {
                 boolean there = followPath(x, y, h, out);
@@ -707,7 +848,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     }
 
     private boolean isFlowerMode() {
-        return mode == Mode.FLOWER_IN || mode == Mode.FLOWER_SHAKE || mode == Mode.FLOWER_HOLD;
+        return mode == Mode.FLOWER_IN || mode == Mode.FLOWER_PRESS || mode == Mode.FLOWER_SHAKE
+                || mode == Mode.FLOWER_HOLD;
     }
 
     private void startShake(double x, double y, double now) {
@@ -1196,10 +1338,169 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             backLeads = back < front;
         }
         remaining = pathLength;
+        planS = planH = null;
+        planPending = PLAN_HEADING && !freeEnd && !faceTravel && pathLength > 1e-6;
+        unwrappedHeading = lastHeading = h;
     }
 
     private static double turnSize(double from, double to) {
         return Math.abs(Math.IEEEremainder(to - from, 2 * Math.PI));
+    }
+
+    // Heading plan for the path from heading h: planS path inches from the start, planH the heading there (not wrapped,
+    // so it can turn the long way). Picks the plan with the least estimated time over a grid of path steps and
+    // headings: each step takes the longest of driving it at the speed the path allows there (speeding up, slowing
+    // down, corners), driving it at full power at that heading (slower sideways) plus the power the turn takes,
+    // and the turn at DRIVE_TURN_MAX_POWER. Headings that bring the robot inside HIVE_CORNER_CLEARANCE of a HIVE
+    // corner cost PLAN_CORNER_PENALTY s per inch. Ends at the end heading turnDoneAt before the end
+    private void planHeading(double h) {
+        double[][] pts = path;
+        int n = Math.max(1, (int) Math.ceil(pathLength / Math.max(0.5, PLAN_STEP)));
+        double ds = pathLength / n;
+        // Sample points along the path, the travel direction of each step, and the speed allowed at each step's middle
+        double[] sx = new double[n + 1], sy = new double[n + 1], dirX = new double[n], dirY = new double[n];
+        double[] vAt = new double[n];
+        int seg = 0;
+        double segStart = 0;
+        for (int i = 0; i <= n; i++) {
+            double s = i * ds;
+            double segLen = Math.hypot(pts[seg + 1][0] - pts[seg][0], pts[seg + 1][1] - pts[seg][1]);
+            while (seg + 2 < pts.length && s > segStart + segLen) {
+                segStart += segLen;
+                seg++;
+                segLen = Math.hypot(pts[seg + 1][0] - pts[seg][0], pts[seg + 1][1] - pts[seg][1]);
+            }
+            double f = segLen > 1e-9 ? Math.min(1, (s - segStart) / segLen) : 1;
+            sx[i] = pts[seg][0] + f * (pts[seg + 1][0] - pts[seg][0]);
+            sy[i] = pts[seg][1] + f * (pts[seg + 1][1] - pts[seg][1]);
+        }
+        double[] cornerAt = new double[pts.length];
+        double along = 0;
+        for (int k = 1; k < pts.length; k++) {
+            along += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]);
+            cornerAt[k] = along;
+        }
+        for (int i = 0; i < n; i++) {
+            double dx = sx[i + 1] - sx[i], dy = sy[i + 1] - sy[i], d = Math.hypot(dx, dy);
+            dirX[i] = d > 1e-9 ? dx / d : 1;
+            dirY[i] = d > 1e-9 ? dy / d : 0;
+            double mid = (i + 0.5) * ds;
+            double v = Math.min(Math.sqrt(2 * ROUTE_ACCEL * mid), Math.sqrt(2 * ROUTE_DECEL * (pathLength - mid)));
+            for (int k = 1; k + 1 < pts.length; k++) {
+                if (!Double.isInfinite(pathCap[k])) {
+                    double gap = Math.abs(mid - cornerAt[k]);
+                    double a = mid < cornerAt[k] ? ROUTE_DECEL : ROUTE_ACCEL;
+                    v = Math.min(v, Math.sqrt(pathCap[k] * pathCap[k] + 2 * a * gap));
+                }
+            }
+            vAt[i] = Math.max(3, v);
+        }
+        // Heading grid: h + (k - half) steps, up to 360 deg either way
+        double step = Math.toRadians(Math.max(1, PLAN_HEADING_STEP_DEG));
+        int half = (int) Math.round(2 * Math.PI / step);
+        int m = 2 * half + 1;
+        // End: the end heading, the short or the long way, at the nearest grid heading
+        double endShort = Math.IEEEremainder(endHeading - h, 2 * Math.PI);
+        int[] endK = {(int) Math.round(endShort / step) + half,
+                (int) Math.round((endShort - Math.signum(endShort == 0 ? 1 : endShort) * 2 * Math.PI) / step) + half};
+        boolean[] isEnd = new boolean[m];
+        for (int k : endK) {
+            if (k >= 0 && k < m) isEnd[k] = true;
+        }
+        int endFrom = (int) Math.ceil((pathLength - turnDoneAt) / ds - 1e-9);
+        endFrom = Math.max(1, Math.min(n, endFrom));
+        boolean flower = mode == Mode.TO_FLOWER;
+        double front = flower ? FLOWER_DOWN_FRONT : SimpleParkBase.ROBOT_FRONT;
+        double halfWidth = SimpleParkBase.ROBOT_WIDTH / 2;
+        int maxJump = Math.max(1, (int) Math.ceil(Math.toRadians(60) / step));
+        double turnRate = Math.toRadians(Math.max(1, DRIVE_TURN_MAX_DPS));
+        double turnPower = Math.max(0.05, DRIVE_TURN_MAX_POWER);
+        double[] cost = new double[m], next = new double[m];
+        int[][] from = new int[n + 1][m];
+        java.util.Arrays.fill(cost, Double.POSITIVE_INFINITY);
+        cost[half] = 0;
+        double[] stepSpeed = new double[2 * m];
+        double[] penalty = new double[m];
+        for (int i = 0; i < n; i++) {
+            // Full power speed along this step at each half grid heading
+            for (int q = 0; q < 2 * m - 1; q++) {
+                stepSpeed[q] = speedPerPower(dirX[i], dirY[i], h + (q / 2.0 - half) * step) * DRIVE_MAX_POWER;
+            }
+            boolean endOnly = i + 1 >= endFrom;
+            for (int k = 0; k < m; k++) {
+                penalty[k] = endOnly && !isEnd[k] ? Double.POSITIVE_INFINITY
+                        : cornerPenalty(sx[i + 1], sy[i + 1], h + (k - half) * step, front, halfWidth);
+            }
+            java.util.Arrays.fill(next, Double.POSITIVE_INFINITY);
+            for (int j = 0; j < m; j++) {
+                if (Double.isInfinite(cost[j])) continue;
+                int lo = Math.max(0, j - maxJump), hi = Math.min(m - 1, j + maxJump);
+                for (int k = lo; k <= hi; k++) {
+                    if (Double.isInfinite(penalty[k])) continue;
+                    double turn = Math.abs(k - j) * step;
+                    double fast = stepSpeed[j + k];
+                    double t = Math.max(Math.max(ds / Math.min(vAt[i], fast), ds / fast + TURN_KV * turn),
+                            Math.max(turn * TURN_KV / turnPower, turn / turnRate));
+                    double c = cost[j] + t + penalty[k];
+                    if (c < next[k]) {
+                        next[k] = c;
+                        from[i + 1][k] = j;
+                    }
+                }
+            }
+            double[] swap = cost;
+            cost = next;
+            next = swap;
+        }
+        int best = -1;
+        for (int k = 0; k < m; k++) {
+            if (!Double.isInfinite(cost[k]) && (best < 0 || cost[k] < cost[best])) best = k;
+        }
+        planS = new double[n + 1];
+        planH = new double[n + 1];
+        if (best < 0) {
+            // Nothing fits (a short path with a big turn): the short way, all at the start
+            for (int i = 0; i <= n; i++) {
+                planS[i] = i * ds;
+                planH[i] = i == 0 ? h : h + endShort;
+            }
+            return;
+        }
+        for (int i = n, k = best; i >= 0; i--) {
+            planS[i] = i * ds;
+            planH[i] = h + (k - half) * step;
+            if (i > 0) k = from[i][k];
+        }
+        // The grid end heading is within half a step: the exact one, same turn count
+        double exactEnd = h + endShort + Math.round((planH[n] - h - endShort) / (2 * Math.PI)) * 2 * Math.PI;
+        for (int i = endFrom; i <= n; i++) {
+            planH[i] = exactEnd;
+        }
+    }
+
+    // PLAN_CORNER_PENALTY s per inch the robot at (x, y, heading h) is inside HIVE_CORNER_CLEARANCE of a HIVE corner
+    private static double cornerPenalty(double x, double y, double h, double front, double halfWidth) {
+        double cos = Math.cos(h), sin = Math.sin(h), worst = 0;
+        for (int c = 0; c < 4; c++) {
+            double px = (c < 2 ? HIVE_MIN_X : HIVE_MAX_X) - x, py = (c % 2 == 0 ? HIVE_MIN_Y : HIVE_MAX_Y) - y;
+            // Corner in the robot frame: u forward, w left
+            double u = px * cos + py * sin, w = -px * sin + py * cos;
+            double du = Math.max(0, Math.max(u - front, -SimpleParkBase.ROBOT_BACK - u));
+            double dw = Math.max(0, Math.abs(w) - halfWidth);
+            worst = Math.max(worst, HIVE_CORNER_CLEARANCE - Math.hypot(du, dw));
+        }
+        return worst > 0 ? PLAN_CORNER_PENALTY * worst : 0;
+    }
+
+    // Planned heading at s path inches from the start
+    private double plannedHeading(double s) {
+        int n = planS.length - 1;
+        if (s <= 0) return planH[0];
+        if (s >= planS[n]) return planH[n];
+        double ds = planS[1] - planS[0];
+        int i = Math.min(n - 1, (int) (s / ds));
+        double f = (s - planS[i]) / ds;
+        return planH[i] + f * (planH[i + 1] - planH[i]);
     }
 
     // Field power and turn toward the path's end, true once there. Sets remaining
@@ -1299,9 +1600,25 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         // Heading: the travel direction (front or back) on long paths until TURN_OUT_START, then the end heading
         // Free end: the travel heading all the way, then holds the heading it has at the end
         // Otherwise the end heading, the turn spread over the time left
+        // Planned: the plan's heading PLAN_LEAD s ahead, turning at the rate that gets there in that time
+        unwrappedHeading += Math.IEEEremainder(h - lastHeading, 2 * Math.PI);
+        lastHeading = h;
+        if (planPending) {
+            planPending = false;
+            planHeading(unwrappedHeading);
+        }
         double want = endHeading;
         double timeLeft = Math.max(0, remaining - turnDoneAt)
                 / Math.max(DRIVE_TURN_REF_SPEED, Math.hypot(vx, vy));
+        if (planH != null) {
+            double lead = Math.max(DRIVE_TURN_REF_SPEED, Math.hypot(vx, vy)) * PLAN_LEAD;
+            double wantU = plannedHeading(pathLength - remaining + lead);
+            double planErr = wantU - unwrappedHeading;
+            out[2] = pathTurnPower(planErr, PLAN_LEAD, endDist < DRIVE_SETTLE_DISTANCE);
+            double endErr = Math.abs(Math.IEEEremainder(endHeading - h, 2 * Math.PI));
+            return endDist < DRIVE_END_TOLERANCE && Math.hypot(vx, vy) < DRIVE_END_SPEED
+                    && endErr < Math.toRadians(DRIVE_END_HEADING_DEG);
+        }
         if (faceTravel && remaining > DRIVE_SETTLE_DISTANCE
                 && (freeEnd || 1 - remaining / pathLength < TURN_OUT_START)) {
             want = Math.atan2(ly - y, lx - x) + (backLeads ? Math.PI : 0);
@@ -1349,7 +1666,10 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double offset = shakeStep == 0 ? SHAKE_DISTANCE : 0;
         double tx = shakeX + Math.sin(shakeHeading) * offset;
         double ty = shakeY - Math.cos(shakeHeading) * offset;
-        double ex = tx - x, ey = ty - y;
+        // Sideways only: forward it just keeps pushing into the flower (FLOWER_HOLD_POWER)
+        double c = Math.cos(shakeHeading), s = Math.sin(shakeHeading);
+        double along = (tx - x) * c + (ty - y) * s;
+        double ex = tx - x - along * c, ey = ty - y - along * s;
         if (Math.hypot(ex, ey) < 0.5 || now - shakeStepStart > SHAKE_MOVE_TIMEOUT) {
             shakeStep++;
             shakeStepStart = now;
@@ -1364,8 +1684,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             px /= p;
             py /= p;
         }
-        out[0] = px;
-        out[1] = py;
+        out[0] = px + c * FLOWER_HOLD_POWER;
+        out[1] = py + s * FLOWER_HOLD_POWER;
         out[2] = getAimRotationPower(Math.IEEEremainder(shakeHeading - h, 2 * Math.PI), 0,
                 Math.toRadians(DRIVE_TURN_TOLERANCE_DEG));
         return false;
@@ -1480,15 +1800,29 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                                       double rotate) {
         wallBraking = false;
         wallTurnPush = false;
-        if (!WALL_BRAKE || !caydenControls()) {
+        if (!caydenControls()) {
             return false;
         }
         double fx = fieldPower[0], fy = fieldPower[1];
-        double mag = Math.hypot(fx, fy);
         double now = System.nanoTime() / 1e9;
         double x = position.xInches, y = position.yInches, h = position.headingRadians;
         boolean flowerDown = flowerDownNow || now - flowerUpAt < FLOWER_RAISE_SECONDS;
         updateWallGaps(x, y, h, flowerDown, wallGap);
+        lastWallX = x;
+        lastWallY = y;
+        if (wallAvoid) {
+            avoidWalls(fieldPower, rotate, h, flowerDown, now);
+        }
+        if (WALL_CONTACT_LEARN) {
+            detectWallContact(x, y, flowerDown, fieldPower[0], fieldPower[1], now);
+        }
+        return fieldPower[0] != fx || fieldPower[1] != fy;
+    }
+
+    // Wall braking, turning push off and hug, corner hug. Changes power (field x, y) in place
+    private void avoidWalls(double[] power, double rotate, double h, boolean flowerDown, double now) {
+        double fx = power[0], fy = power[1];
+        double mag = Math.hypot(fx, fy);
         // Stick push toward each wall, for the "already at the wall" pushes
         double stick = Math.min(1, Math.hypot(g1.left_stick_x, g1.left_stick_y));
         double ux = mag > 1e-6 ? fx / mag : 0, uy = mag > 1e-6 ? fy / mag : 0;
@@ -1519,6 +1853,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             horizon = WALL_TURN_COAST;
         }
         java.util.Arrays.fill(turnSpeed, Double.POSITIVE_INFINITY);
+        double x = lastWallX, y = lastWallY;
         if (Math.abs(ccw) > Math.toRadians(5)) {
             for (double t = WALL_TURN_STEP; t <= horizon + 1e-9; t += WALL_TURN_STEP) {
                 updateWallGaps(x, y, h + ccw * t, flowerDown, futureGap);
@@ -1555,6 +1890,10 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 hugPower[i] = Math.max(0, Math.min(WALL_HUG_MAX_POWER, WALL_HUG_KP * (wallGap[i] - hugGap[i])));
             }
         }
+        // Corner turn: keeps pushing on the side wall it was touching
+        if (cornerActive && cornerHug && cornerSide >= 0) {
+            hugPower[cornerSide] = Math.max(hugPower[cornerSide], CORNER_HUG_POWER);
+        }
         double px = fx, py = fy;
         if (hugPower[1] > 0) px = Math.max(px, hugPower[1]);
         if (hugPower[0] > 0) px = Math.min(px, -hugPower[0]);
@@ -1565,16 +1904,40 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double[] speedToward = {-vx, vx, -vy, vy};
         double[] powerToward = {-px, px, -py, py};
         double[][] out = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        double band = Math.max(0.5, WALL_BRAKE_BAND);
         for (int i = 0; i < 4; i++) {
             wallCap[i] = Double.POSITIVE_INFINITY;
             boolean pushing = turnSpeed[i] < 0;
-            if (ignore[i] || (powerToward[i] <= 0 && !pushing)) {
+            double v = speedToward[i];
+            // Also brakes with the stick let go if it still goes toward the wall
+            if (ignore[i] || (powerToward[i] <= 0 && !pushing && v <= WALL_COAST_BRAKE_SPEED)) {
                 continue;
             }
-            double room = wallGap[i] + WALL_EXTRA;
-            double allowed = stopSpeed(out[i][0], out[i][1], h, room - Math.max(0, speedToward[i]) * WALL_LATENCY, 0);
-            allowed = Math.min(allowed, turnSpeed[i]);
-            double cap = allowed / speedPerPower(out[i][0], out[i][1], h) + WALL_KV * (allowed - speedToward[i]);
+            // Speed it may have here to stop at the wall at WALL_DECEL, after the loop delay
+            double room = wallGap[i] + WALL_EXTRA - Math.max(0, v) * WALL_LATENCY;
+            double allowed = Math.min(Math.sqrt(2 * WALL_DECEL * Math.max(0, room)), turnSpeed[i]);
+            double spp = speedPerPower(out[i][0], out[i][1], h);
+            double cap;
+            if (allowed < 0) {
+                // Turning push off
+                cap = allowed / spp + WALL_KV * (allowed - v);
+            } else {
+                // Full power well under the plan, fading to 0 at it, reverse over it (small forward power hardly
+                // slows it, so it doesn't count on that)
+                double err = allowed - v;
+                if (err >= band) {
+                    cap = allowed / spp + WALL_KV_UP * err;
+                } else if (err >= 0) {
+                    cap = (allowed / spp + WALL_KV_UP * band) * err / band;
+                } else {
+                    cap = WALL_KV * err;
+                }
+                // Never stops short when pushed toward the wall slowly: creeps on until it touches
+                if (powerToward[i] > 0 && v < WALL_CREEP_SPEED && turnSpeed[i] >= WALL_CREEP_SPEED) {
+                    cap = Math.max(cap, Math.min(Math.min(WALL_CREEP_MAX, powerToward[i]),
+                            WALL_CREEP_POWER * SPEED_FORWARD / spp));
+                }
+            }
             wallCap[i] = Math.max(pushing ? -WALL_TURN_MAX_PUSH : -WALL_MAX_REVERSE, cap);
             if (pushing && wallCap[i] < powerToward[i] && wallCap[i] < 0) {
                 wallTurnPush = true;
@@ -1596,14 +1959,117 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             double scaled = Math.signum(px) * Math.max(Math.abs(px), Math.abs(px) + share * (full - Math.abs(px)));
             nx = clampAxis(scaled, wallCap[0], wallCap[1]);
         }
-        if (nx == fx && ny == fy) {
-            return false;
+        if (nx != fx || ny != fy) {
+            wallBraking = true;
         }
-        wallBraking = true;
-        fieldPower[0] = nx;
-        fieldPower[1] = ny;
-        return true;
+        power[0] = nx;
+        power[1] = ny;
     }
+
+    // Pushed against a wall (power toward it, not moving): moves the pose there and learns where the wall is
+    private void detectWallContact(double x, double y, boolean flowerDown, double px, double py, double now) {
+        double vx = getVelX(), vy = getVelY();
+        for (int i = 0; i < 4; i++) {
+            double powerToward = i == 0 ? -px : i == 1 ? px : i == 2 ? -py : py;
+            double speedToward = i == 0 ? -vx : i == 1 ? vx : i == 2 ? -vy : vy;
+            if (flowerDown) {
+                wallContact.clear(i);
+                continue;
+            }
+            if (!wallContact.update(i, powerToward, speedToward, getTurnRate(), wallGap[i], now)) {
+                continue;
+            }
+            int axis = i < 2 ? 0 : 1;
+            double outward = i == 0 || i == 2 ? -1 : 1;
+            double gap = wallGap[i];
+            double variance = WallContact.learn(i, gap, getPoseAxisVariance(axis));
+            correctPoseAxis(axis, (axis == 0 ? x : y) + outward * gap, variance);
+            lastContact = String.format(java.util.Locale.US, "%s wall, pose was %.1f in off", WALL_NAMES[i], gap);
+            android.util.Log.i("WallContact", String.format(java.util.Locale.US,
+                    "%s wall at (%.1f, %.1f): gap %.2f in, wall shift now %.2f +- %.2f in", WALL_NAMES[i], x, y, gap,
+                    WallContact.getShift(i), WallContact.getShiftSigma(i)));
+        }
+    }
+
+    private static final String[] WALL_NAMES = {"-x", "+x", "-y", "+y"};
+    // Intake heading that faces each wall
+    private static final double[] FACE_WALL = {Math.PI, 0, -Math.PI / 2, Math.PI / 2};
+    private final double[] cornerToward = new double[4];
+
+    // Corner turn: driving into a corner it turns to face the end wall with the intake, side flat on the other
+    @Override
+    protected double manualTurnAssist(KalmanPositionFilter.FieldPosition position, double[] fieldPower,
+                                      boolean allowed) {
+        lastWallX = position.xInches;
+        lastWallY = position.yInches;
+        if (!allowed || !caydenControls() || !wallAvoid || !cornerTurnOn) {
+            cornerActive = false;
+            cornerTurnDone = false;
+            return Double.NaN;
+        }
+        double fx = fieldPower[0], fy = fieldPower[1];
+        double h = position.headingRadians;
+        double now = System.nanoTime() / 1e9;
+        boolean flowerDown = flowerDownNow || now - flowerUpAt < FLOWER_RAISE_SECONDS;
+        updateWallGaps(position.xInches, position.yInches, h, flowerDown, cornerGap);
+        double[] toward = cornerToward;
+        toward[0] = -fx;
+        toward[1] = fx;
+        toward[2] = -fy;
+        toward[3] = fy;
+        if (cornerActive || cornerTurnDone) {
+            // Still heading into the same corner, a bit of slack on the start limits
+            boolean keep = toward[cornerEnd] >= CORNER_STICK_END && cornerGap[cornerEnd] <= CORNER_END_GAP + 6
+                    && cornerGap[cornerSide] <= CORNER_SIDE_GAP + 3 && toward[cornerSide] >= -0.2;
+            if (!keep) {
+                cornerActive = false;
+                cornerTurnDone = false;
+            }
+        }
+        if (!cornerActive && !cornerTurnDone) {
+            int end = -1, side = -1;
+            for (int e = 0; e < 4; e++) {
+                if (toward[e] < CORNER_STICK || cornerGap[e] > CORNER_END_GAP) {
+                    continue;
+                }
+                int first = e < 2 ? 2 : 0;
+                for (int s = first; s < first + 2; s++) {
+                    if (cornerGap[s] > CORNER_SIDE_GAP || toward[s] < -0.1) {
+                        continue;
+                    }
+                    // Diagonal into the corner: slides on the closer wall, faces the other
+                    if (toward[s] >= CORNER_STICK && cornerGap[s] > cornerGap[e]) {
+                        continue;
+                    }
+                    if (side < 0 || cornerGap[s] < cornerGap[side]) {
+                        end = e;
+                        side = s;
+                    }
+                }
+            }
+            if (end < 0) {
+                return Double.NaN;
+            }
+            cornerEnd = end;
+            cornerSide = side;
+            cornerActive = true;
+            cornerHug = cornerGap[side] <= CORNER_HUG_GAP;
+        }
+        if (cornerTurnDone) {
+            return Double.NaN;
+        }
+        double tolerance = Math.toRadians(CORNER_TOLERANCE_DEG);
+        double error = Math.IEEEremainder(FACE_WALL[cornerEnd] - h, 2 * Math.PI);
+        if (Math.abs(error) <= tolerance) {
+            cornerActive = false;
+            cornerTurnDone = true;
+            return Double.NaN;
+        }
+        double p = getAimRotationPower(error, 0, tolerance);
+        return Math.max(-CORNER_TURN_MAX_POWER, Math.min(CORNER_TURN_MAX_POWER, p));
+    }
+    // Pose of this loop's hand driving, for the turning footprint
+    private double lastWallX, lastWallY;
 
     // Power along one axis, at most capPlus toward the + wall and capMinus toward the - wall
     private static double clampAxis(double power, double capMinus, double capPlus) {
@@ -1614,7 +2080,16 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
 
     // Inches from the robot (and its lowered flower intake) to each wall. With the flower down the intake also
     // stops at the posts at the bottom of a field flower
+    // The walls are where wall contacts put them (WallContact's learned shift)
     private void updateWallGaps(double x, double y, double h, boolean flowerDown, double[] wallGap) {
+        nominalWallGaps(x, y, h, flowerDown, wallGap);
+        for (int i = 0; i < 4; i++) {
+            wallGap[i] += WallContact.getShift(i);
+        }
+    }
+
+    // Same from the field drawing
+    private void nominalWallGaps(double x, double y, double h, boolean flowerDown, double[] wallGap) {
         double halfWidth = SimpleParkBase.ROBOT_WIDTH / 2;
         double lo = SimpleParkBase.WALL_INSET, hi = 144 - SimpleParkBase.WALL_INSET;
         // Robot frame
@@ -1692,6 +2167,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             case TO_FLOWER: m = String.format(java.util.Locale.US, "to flower, %.0f in left%s", remaining,
                     Double.isNaN(flowerLoweredAt) ? "" : ", lowering"); break;
             case FLOWER_IN: m = "driving into the flower"; break;
+            case FLOWER_PRESS: m = "pressing on until it touches"; break;
             case FLOWER_SHAKE: m = "shake"; break;
             case TO_SHOOT: m = String.format(java.util.Locale.US, "to shoot spot, %.0f in left%s", remaining,
                     shootAiming ? ", aiming" : ""); break;
@@ -1699,9 +2175,14 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             default: m = lastResult; break;
         }
         telemetry.addData("Dpad drive", (m.isEmpty() ? "none" : m) + (g2Held ? " (g2 holding)" : ""));
+        telemetry.addData("Wall avoid", "%s, corner turn %s%s", wallAvoid ? "on (g1 y = off)" : "OFF (g1 y = on)",
+                cornerTurnOn ? "on (g1 x = off)" : "OFF (g1 x = on)", cornerActive ? ", TURNING" : "");
         if (debugTelemetry) {
             telemetry.addData("Wall gaps", "-x %.1f +x %.1f -y %.1f +y %.1f%s", wallGap[0], wallGap[1], wallGap[2],
                     wallGap[3], wallTurnPush ? ", TURN PUSH" : wallBraking ? ", BRAKING" : "");
+            telemetry.addData("Wall shifts", "-x %.1f +x %.1f -y %.1f +y %.1f, last contact %s",
+                    WallContact.getShift(0), WallContact.getShift(1), WallContact.getShift(2), WallContact.getShift(3),
+                    lastContact.isEmpty() ? "none" : lastContact);
         }
     }
 }

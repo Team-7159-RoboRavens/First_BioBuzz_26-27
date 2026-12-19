@@ -256,6 +256,33 @@ public final class KalmanPositionFilter {
         covariance[8] += headingVariance;
     }
 
+    // A measurement of x alone (axis 0) or y alone (axis 1), e.g. touching a field wall, with this variance (square
+    // inches). Moves the heading too through the covariance. Returns the residual (measured - estimate) it used
+    public double correctAxis(int axis, double measured, double variance) {
+        if (!hasFieldPose || !isFinite(measured) || !(variance > 0)) {
+            return 0;
+        }
+        int a = axis == 0 ? 0 : 1;
+        double r = measured - (a == 0 ? x : y);
+        double s = covariance[a * 4] + variance;
+        // K = P[:, a] / s, then x += K r and P -= K P[a, :]
+        double k0 = covariance[a] / s, k1 = covariance[3 + a] / s, k2 = covariance[6 + a] / s;
+        applyCorrection(x, y, k0 * r, k1 * r, k2 * r);
+        double[] k = {k0, k1, k2};
+        double[] row = {covariance[a * 3], covariance[a * 3 + 1], covariance[a * 3 + 2]};
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                covariance[i * 3 + j] -= k[i] * row[j];
+            }
+        }
+        return r;
+    }
+
+    // Variance of x (axis 0) or y (axis 1) alone, square inches
+    public double getAxisVariance(int axis) {
+        return covariance[axis == 0 ? 0 : 4];
+    }
+
     // 1 sigma of the position estimate, inches (the larger of x and y)
     public double getPositionSigma() {
         return Math.sqrt(Math.max(covariance[0], covariance[4]));

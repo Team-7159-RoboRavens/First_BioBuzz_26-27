@@ -35,9 +35,11 @@ public final class SweepShotConfig {
     // driver saw 45 in going a little short with the older settings (2026-12-14), so it was +6 RPM to 38 in, fading to 0
     // at 58 in. 2026-12-14 Cayden teleop with that (driver): 35-42 in went in 1-2 in high, so about 2.5 RPM less
     // (HitChanceAim also adds ~1 there now); the far corners (~78 in, 55-58 deg off) mostly hit the middle of the lip and
-    // fell out at the model's RPM (flywheel on target), so +3 past 76 in
+    // fell out at the model's RPM (flywheel on target), so +3 past 76 in.
+    // 2026-12-18 Cayden teleop (driver, no tags): mid range went ~1.5 in long with the flywheel on target, so -1.8 at
+    // 52-60 in (~0.85 in of landing per RPM there), -0.6 at 45 and 68
     public static final double[] RPM_TRIM_DISTANCE = {25, 38, 45, 52, 60, 68, 76, 140};
-    public static final double[] RPM_TRIM = {2.5, 2.5, 2, 1, 1, 2, 3, 3};
+    public static final double[] RPM_TRIM = {2.5, 2.5, 1.4, -0.8, -0.8, 1.4, 3, 3};
 
     // Aim for the highest hit chance (HitChanceAim) instead of the center of the window, with these settings only
     public static final boolean USE_HIT_CHANCE_AIM = true;

@@ -96,6 +96,16 @@ public class         WorkingBotButtonMap extends PinpointBM {
     public static double FINE_AIM_TOLERANCE_INCHES = 0.25;
     public static double FINE_AIM_MIN_DEG = 0.15;
     public static double FINE_AIM_CREEP_DPS = 4;
+    // 2026-12-18 Cayden teleop: standing still the aim target jumped ~0.85 deg loop to loop (p90 2.5) and the fine aim
+    // chased each jump with the friction power on, so the robot turned back and forth (turn power flipped ~2x/s, aim
+    // err median 0.85 deg vs 0.5 in TeleOpWorkingBot). Now, fine aim only: the target it turns to is smoothed over
+    // AIM_TARGET_SMOOTH_SECONDS (moved along by the target's own rate, so a moving aim doesn't lag), a jump over
+    // AIM_TARGET_JUMP_DEG is taken at once, and once inside the tolerance it holds still until the smoothed error
+    // grows past FINE_AIM_RELEASE_DEG. Still wobbles: raise these. Sits off too far: lower FINE_AIM_RELEASE_DEG.
+    // The logged aim_err and the feed check use the raw target. 0 smooth seconds / 0 release = off
+    public static double AIM_TARGET_SMOOTH_SECONDS = 0.15;
+    public static double AIM_TARGET_JUMP_DEG = 6;
+    public static double FINE_AIM_RELEASE_DEG = 0.6;
     // While aiming, the drive power is cut so the turn always gets its power (instead of everything scaled down
     // together, which halved the turn at full strafe power). False = the old scaling
     public static boolean AIM_TURN_PRIORITY = true;
@@ -725,7 +735,16 @@ public class         WorkingBotButtonMap extends PinpointBM {
             if (useFineAim() && AIM_PROFILE) {
                 double tolerance = Math.max(Math.toRadians(FINE_AIM_MIN_DEG), Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
                         Math.atan2(FINE_AIM_TOLERANCE_INCHES, Math.max(1, shot.distance))));
-                rotate = getProfiledRotationPower(headingError, shot.headingRate, tolerance, FINE_AIM_CREEP_DPS);
+                double release = Math.max(tolerance, Math.toRadians(FINE_AIM_RELEASE_DEG));
+                double error = smoothedAimError(shot.heading, shot.headingRate, position.headingRadians);
+                if (Math.abs(error) <= tolerance) {
+                    fineAimHolding = true;
+                } else if (Math.abs(error) > release) {
+                    fineAimHolding = false;
+                }
+                // Holding: only follows the target's own rate inside the release band, no creep
+                rotate = fineAimHolding ? getProfiledRotationPower(error, shot.headingRate, release, 0)
+                        : getProfiledRotationPower(error, shot.headingRate, tolerance, FINE_AIM_CREEP_DPS);
             } else {
                 double tolerance = Math.min(Math.toRadians(ROTATE_TOLERANCE_DEG),
                         Math.atan2(ROTATE_TOLERANCE_INCHES, Math.max(1, shot.distance)));
@@ -810,6 +829,13 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 double hsin = Math.sin(position.headingRadians);
                 manualField[0] = robotForward * hcos + robotRight * hsin;
                 manualField[1] = robotForward * hsin - robotRight * hcos;
+                // Cayden teleop: turns by itself in a corner, only while nothing else turns
+                boolean assistAllowed = !driverRotating && !aiming && !travelTurning && !flowerTurning;
+                double assist = manualTurnAssist(position, manualField, assistAllowed);
+                if (assistAllowed && !Double.isNaN(assist)) {
+                    rotate = assist;
+                    lastDriveMode = "corner";
+                }
                 if (limitManualDrive(position, manualField, rotate)) {
                     robotForward = manualField[0] * hcos + manualField[1] * hsin;
                     robotRight = manualField[0] * hsin - manualField[1] * hcos;
@@ -893,6 +919,32 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Auto shoot's simulated ball still uses the measured rate
     private double aimTargetRate() {
         return shot != null && shot.valid ? shot.headingRate : 0;
+    }
+
+    // Fine aim's smoothed target heading (AIM_TARGET_SMOOTH_SECONDS), NaN = start over. Starts over (and stops
+    // holding) when the fine aim didn't run for over 0.2 s, so a new aim starts on the raw target
+    private double smoothedAimTarget = Double.NaN;
+    private long smoothedAimNanos = 0;
+    private boolean fineAimHolding = false;
+
+    // Heading error to the smoothed target, radians counterclockwise. targetRate moves the smoothed target along, so it
+    // only smooths the jitter, not the aim's own turning
+    private double smoothedAimError(double target, double targetRate, double heading) {
+        long now = System.nanoTime();
+        double dt = (now - smoothedAimNanos) / 1e9;
+        smoothedAimNanos = now;
+        if (Double.isNaN(smoothedAimTarget) || dt > 0.2 || AIM_TARGET_SMOOTH_SECONDS <= 0) {
+            smoothedAimTarget = target;
+            if (dt > 0.2) {
+                fineAimHolding = false;
+            }
+        } else {
+            double predicted = smoothedAimTarget + targetRate * dt;
+            double diff = Math.IEEEremainder(target - predicted, 2 * Math.PI);
+            smoothedAimTarget = Math.abs(diff) > Math.toRadians(AIM_TARGET_JUMP_DEG) ? target
+                    : predicted + diff * (1 - Math.exp(-dt / AIM_TARGET_SMOOTH_SECONDS));
+        }
+        return Math.IEEEremainder(smoothedAimTarget - heading, 2 * Math.PI);
     }
 
     // targetRate = how fast the target heading moves, rad/s counterclockwise (0 for a target that stays put)
@@ -1311,6 +1363,22 @@ public class         WorkingBotButtonMap extends PinpointBM {
     protected boolean limitManualDrive(KalmanPositionFilter.FieldPosition position, double[] fieldPower,
                                       double rotate) {
         return false;
+    }
+
+    // Cayden teleop: clockwise turn power to use instead of none while driving by hand (NaN = none). Called every
+    // hand driving loop with a known field pose; allowed = nothing else turns this loop
+    protected double manualTurnAssist(KalmanPositionFilter.FieldPosition position, double[] fieldPower,
+                                      boolean allowed) {
+        return Double.NaN;
+    }
+
+    // A measurement of field x (axis 0) or y (axis 1) alone, e.g. from touching a wall
+    protected void correctPoseAxis(int axis, double measured, double variance) {
+        positionFilter.correctAxis(axis, measured, variance);
+    }
+
+    protected double getPoseAxisVariance(int axis) {
+        return positionFilter.getAxisVariance(axis);
     }
 
     // g1 x switches the right bumper between intake only and intake or back. Cayden teleop: always intake or back

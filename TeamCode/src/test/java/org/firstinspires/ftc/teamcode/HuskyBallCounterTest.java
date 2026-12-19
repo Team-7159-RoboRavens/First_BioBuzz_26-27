@@ -20,12 +20,13 @@ public class HuskyBallCounterTest {
     @Before
     public void setUp() {
         HuskyBallCounter.FLOW_DOWN = true;
-        HuskyBallCounter.COUNT_LINE_Y = 130;
+        HuskyBallCounter.COUNT_LINE_Y = 160;
         HuskyBallCounter.ROOF_HEIGHT = 7.42 + 2 / 25.4;
-        HuskyBallCounter.TILT_DEG = 60;
-        HuskyBallCounter.LENS_ABOVE_ROOF = 50.3 / 25.4;
+        HuskyBallCounter.TILT_DEG = 55;
+        HuskyBallCounter.LENS_ABOVE_ROOF = 177.8 / 25.4;
         HuskyBallCounter.HFOV_DEG = 60;
         HuskyBallCounter.BALL_IDS = new int[]{};
+        HuskyBallCounter.MAX_ROWS = 1;
         counter = new HuskyBallCounter();
         t = 0;
     }
@@ -114,6 +115,8 @@ public class HuskyBallCounterTest {
 
     @Test
     public void twoInARowStayTogether() {
+        // Row guessing (off on the robot since 2026-12-18) still works when turned on
+        HuskyBallCounter.MAX_ROWS = 3;
         for (double a = 30; a > 1; a -= 0.5) {
             frame(blob(ball(a, 0), ball(a + D, 0)));
         }
@@ -199,6 +202,8 @@ public class HuskyBallCounterTest {
 
     @Test
     public void backBallFallsBehindLineAfterSplitKeepsCount() {
+        // Row guessing (off on the robot since 2026-12-18) still works when turned on
+        HuskyBallCounter.MAX_ROWS = 3;
         // Two in a row counted together, then they come apart and the back one rolls back behind the line
         double lineAhead = HuskyBallCounter.floorDistanceAt(HuskyBallCounter.COUNT_LINE_Y);
         double front = lineAhead - 2, back = front + D;
@@ -220,11 +225,14 @@ public class HuskyBallCounterTest {
 
     @Test
     public void gappedPairCountedAsThreeIsFixedWhenItSplits() {
+        // Row guessing (off on the robot since 2026-12-18) still works when turned on
+        HuskyBallCounter.MAX_ROWS = 3;
         // A gap of most of a ball makes one box that looks like 3 touching balls. It crosses the line like that and
         // counts 3, then the gap grows, they become two blocks and the extra comes back off
         // Needs the 45 deg bracket: at 60 deg a gap that big shows
         HuskyBallCounter.TILT_DEG = 45;
         HuskyBallCounter.LENS_ABOVE_ROOF = 42.0 / 25.4;
+        HuskyBallCounter.COUNT_LINE_Y = 130;
         double lineAhead = HuskyBallCounter.floorDistanceAt(HuskyBallCounter.COUNT_LINE_Y);
         double front = lineAhead - 1.5, back = front + 1.85 * D;
         boolean sawThree = false;
@@ -243,5 +251,17 @@ public class HuskyBallCounterTest {
         empty();
         assertEquals(true, sawThree);
         assertEquals(2, counter.getCount());
+    }
+
+    @Test
+    public void ballLeavingThroughTheBottomIsNotTakenBack() {
+        // Two balls side by side with a gap (two blocks, one group of tracks), the left one a bit ahead. It leaves
+        // through the bottom of the image first: the one still in view mustn't take it back off (2026-12-18 test)
+        for (double a = 30; a > -4; a -= 0.5) {
+            frame(ball(a, -0.7 * D), ball(a + 1.5, 0.7 * D));
+        }
+        empty();
+        assertEquals(2, counter.getCount());
+        assertEquals(0, counter.getTakenBack());
     }
 }

@@ -28,8 +28,11 @@ public final class HitChanceAim {
     // single best, which jumps around with the simulated scatter)
     public static double PLATEAU = 0.03;
     // The shifted aim must still have this much gap to the rim with no scatter, inches; also checked on the robot,
-    // where the shift is skipped if moving puts it closer
+    // where only as much of the shift is used as keeps it (moving can bring it closer)
     public static double MIN_GAP = 0.5;
+    // On the robot, when the whole shift leaves less than MIN_GAP: halving steps to find how much of it still does
+    // (one simulated ball each, only then). 0 = the old all or nothing
+    public static int PARTIAL_STEPS = 4;
     // Shooter distances to the middle of the rim (inches) and degrees off straight in front of the CELL it is made at
     public static final double[] DISTANCES = {24, 30, 36, 42, 48, 54, 60, 66, 72, 80, 90, 100};
     public static final double[] ANGLES = {0, 10, 20, 30, 40, 50, 60, 70};

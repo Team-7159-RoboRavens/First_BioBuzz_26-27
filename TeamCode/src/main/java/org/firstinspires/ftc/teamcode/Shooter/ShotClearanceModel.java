@@ -534,8 +534,9 @@ public class ShotClearanceModel {
         return true;
     }
 
-    // HitChanceAim on: moves centerAim's answer (hfRpm / hfYaw) by the saved shift for this spot, unless that leaves
-    // less than HitChanceAim.MIN_GAP to the rim (moving shots can)
+    // HitChanceAim on: moves centerAim's answer (hfRpm / hfYaw) by the saved shift for this spot. If the whole shift
+    // leaves less than HitChanceAim.MIN_GAP to the rim (moving shots can), the biggest part of it that doesn't.
+    // 2026-12-18: all or nothing made the aim jump 2-5 deg back and forth standing still near that limit
     private static final double[] shift = new double[2];
     private static void hitChanceShift() {
         if (!HitChanceAim.isOn()) {
@@ -546,12 +547,26 @@ public class ShotClearanceModel {
         if (shift[0] == 0 && shift[1] == 0) {
             return;
         }
-        double rpm = hfRpm + shift[0];
-        double yaw = hfYaw + (du >= 0 ? 1 : -1) * Math.toRadians(shift[1]);
-        if (hard(rpm, yaw) >= HitChanceAim.MIN_GAP) {
-            hfRpm = rpm;
-            hfYaw = yaw;
+        double side = du >= 0 ? 1 : -1;
+        double rpm0 = hfRpm, yaw0 = hfYaw;
+        double use = 0;
+        if (hard(rpm0 + shift[0], yaw0 + side * Math.toRadians(shift[1])) >= HitChanceAim.MIN_GAP) {
+            use = 1;
+        } else {
+            // Halving steps between no shift and the whole shift
+            double lo = 0, hi = 1;
+            for (int i = 0; i < HitChanceAim.PARTIAL_STEPS; i++) {
+                double mid = (lo + hi) / 2;
+                if (hard(rpm0 + mid * shift[0], yaw0 + side * Math.toRadians(mid * shift[1])) >= HitChanceAim.MIN_GAP) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            use = lo;
         }
+        hfRpm = rpm0 + use * shift[0];
+        hfYaw = yaw0 + side * Math.toRadians(use * shift[1]);
     }
 
     // Middle of the rim along y (mirrored frame): its depth is tilted, so taken halfway between the lip and the peak

@@ -6,9 +6,10 @@ import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 // ExtraLoadWallAutoBlue rotated 180 deg about (72, 72), see there
 @Autonomous(name = "ExtraLoadWallAutoRed")
 public class ExtraLoadWallAutoRed extends ExtraLoadAutoRed {
-    private final Pose wallPose = new Pose(INTAKE_POSE.x(), getParkPose().y(), Math.toRadians(180));
+    private final Pose wallPose = new Pose(INTAKE_POSE.x(), 144 - WALL_LANE_Y, Math.toRadians(180));
 
     @Override protected Pose getWallPose() { return wallPose; }
+    @Override protected double getWallTipWaitTime() { return 1.0; }
 
     @Override
     protected PathState afterThirdVolley() {
@@ -21,6 +22,8 @@ public class ExtraLoadWallAutoRed extends ExtraLoadAutoRed {
     @Override protected boolean crossIfNotUp() { return false; }
     @Override
     protected boolean waitForUpBefore(PathState shot) {
-        return shot != PathState.SHOOT_RETURN && super.waitForUpBefore(shot);
+        // Tip seen at the wall: no CELL check at the first shoot pose either
+        boolean afterWallTip = shot == PathState.SHOOT_CROSS && crossedFromWall();
+        return shot != PathState.SHOOT_RETURN && !afterWallTip && super.waitForUpBefore(shot);
     }
 }

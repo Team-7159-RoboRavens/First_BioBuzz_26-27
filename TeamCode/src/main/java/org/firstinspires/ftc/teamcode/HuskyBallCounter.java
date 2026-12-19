@@ -24,8 +24,9 @@ public class HuskyBallCounter {
     public static final int IMAGE_HEIGHT = 240;
     // Balls move down the image going in (camera looks forward and down, the far floor is at the top)
     public static boolean FLOW_DOWN = true;
-    // Image y a cluster's center has to pass to count
-    public static double COUNT_LINE_Y = 130;
+    // Image y a cluster's center has to pass to count (tall bracket: about 6 in in front of the robot; lower leaves too
+    // little floor below the line, so a ball behind another would be cut off at the bottom edge before it counts)
+    public static double COUNT_LINE_Y = 160;
     // Center has to come back this far behind the line to take the count back off (ball spit out)
     public static double LINE_HYSTERESIS = 12;
     // Real ball, inches, and the height of its center while it rolls in (on the floor)
@@ -34,10 +35,10 @@ public class HuskyBallCounter {
     // Roof plate top above the floor, inches: the 2 mm plate sits on the front 1205 dual block mount over the transfer,
     // top 7.42 in up (robot CAD). X samples in HuskyBallCountTest fit this and the field of view
     public static double ROOF_HEIGHT = 7.42 + 2 / 25.4;
-    // Lens center above the roof and camera tilt below level, from the 60 deg bracket CAD (huskylens_mount_60, lens 70 mm past its base).
-    // The 45 deg bracket: 42.0 mm and 45, the 65 deg one: 31.5 mm and 65
-    public static double LENS_ABOVE_ROOF = 50.3 / 25.4;
-    public static double TILT_DEG = 60;
+    // Lens center above the roof and camera tilt below level, from the tall bracket CAD (huskylens_mount_tall, over the
+    // raised flower, lens 94 mm past the roof's front edge). The 60 deg bracket: 50.3 mm and 60, the 45 deg one: 42.0 mm and 45
+    public static double LENS_ABOVE_ROOF = 177.8 / 25.4;
+    public static double TILT_DEG = 55;
     // Horizontal field of view, deg. DFRobot doesn't publish it for the original HuskyLens: fitted by X samples
     public static double HFOV_DEG = 60;
     // Side by side balls are this many ball widths apart, one behind the other this many ball diameters apart on the floor
@@ -48,10 +49,16 @@ public class HuskyBallCounter {
     public static double COL_EXTRA_FRACTION = 0.7;
     public static double ROW_EXTRA_FRACTION = 0.75;
     public static int MAX_COLS = 3;
-    public static int MAX_ROWS = 3;
+    // 1 = side by side only. Moving balls come out 15-30% taller (motion blur, still balls fit the model), and two balls
+    // touching diagonally make a 2x2 box, so rows over-counted: 2026-12-18 replay 3 -> 6 of 9 right with 1 (and the
+    // exit edge fix in regroup). 3 turns the row guess back on
+    public static int MAX_ROWS = 1;
     public static int MAX_PER_CLUSTER = 4;
     // Clusters smaller than this part of a ball, in both width and height, are noise
     public static double MIN_BALL_FRACTION = 0.35;
+    // A piece cut off by the exit edge shorter than this part of a ball is mostly under the roller: the balls it held
+    // went in and aren't taken back when the cluster splits (2026-12-18 replay: 0.3-0.8 all score the same)
+    public static double EXIT_GONE_FRACTION = 0.5;
     // Blocks closer than this part of a ball are one cluster (separate balls merged by it are still counted by size)
     public static double MERGE_GAP_FRACTION = 0.3;
     // Color IDs that are balls, empty = every learned ID
@@ -445,7 +452,14 @@ public class HuskyBallCounter {
             boolean entryCut = FLOW_DOWN ? c.box.top <= 1 : c.box.bottom() >= IMAGE_HEIGHT - 1;
             clipped |= entryCut || c.box.left <= 1 || c.box.right() >= IMAGE_WIDTH - 1;
         }
-        if (!clipped && poolCounted > measured) {
+        // A cluster gone from view, or a piece cut short by the exit edge, went in: don't take it back
+        // (2026-12-18 test: 4 balls taken back as they went under the roller)
+        boolean gone = groupClusters.size() < group.size();
+        for (Cluster c : groupClusters) {
+            boolean exitCut = FLOW_DOWN ? c.box.bottom() >= IMAGE_HEIGHT - 1 : c.box.top <= 1;
+            gone |= exitCut && c.box.height < EXIT_GONE_FRACTION * c.ballHeightPx;
+        }
+        if (!clipped && !gone && poolCounted > measured) {
             takeBack(poolCounted - measured);
             poolCounted = measured;
         }
