@@ -8,16 +8,16 @@ import com.qualcomm.robotcore.util.ElapsedTime;
 @TeleOp(name = "HuskyLens Multi-Color Tuner", group = "Tuning")
 public class HuskyLensTeleOp extends LinearOpMode {
 
-    private HuskyLens huskyLens;
+    private HuskyLens huskylens;
     private ElapsedTime timer;
 
-    public double expectedSide(double y) {
-        return 0.5*y+0.1;
+    public double expectedArea(double y) {
+        return 0.2*y+40;
     }
 
     @Override
     public void runOpMode() {
-        huskyLens = hardwareMap.get(HuskyLens.class, "huskylens");
+        huskylens = hardwareMap.get(HuskyLens.class, "huskylens");
 
         telemetry.addLine("Ready");
         telemetry.update();
@@ -26,13 +26,11 @@ public class HuskyLensTeleOp extends LinearOpMode {
 
         timer = new ElapsedTime();
 
-        double a;
         double b;
 
-
-
+//        telemetry.addData("Before for loop", );
         while (opModeIsActive()) {
-            HuskyLens.Block[] blocks = huskyLens.blocks();
+            HuskyLens.Block[] blocks = huskylens.blocks();
 
 
             // Keep track of how many of your 3 colors are visible
@@ -41,9 +39,9 @@ public class HuskyLensTeleOp extends LinearOpMode {
             int ID3 = 0;
 
             for (HuskyLens.Block block : blocks) {
-                double sideLength = expectedSide(block.y);
-                double bottomLength = expectedSide(block.y);
                 int ballArea = block.width * block.height;
+
+
 
                 // Separate the telemetry logic by the specific ID numbers you trained
                 if (block.id == 1) {
@@ -60,10 +58,12 @@ public class HuskyLensTeleOp extends LinearOpMode {
                 }
                 else if (block.id == 3) {
                     //calculate ID3
-                    if (sideLength >= 0.2) {
-                        a = Math.ceil(sideLength);
-                        b = Math.ceil(bottomLength);
-                        ID3 += Math.max((int) a, (int) b);
+                    if (ballArea >= 0.2) {
+                        b = ballArea/expectedArea(block.y);
+                        telemetry.addData("b1",b);
+                        b = Math.ceil(b);
+                        telemetry.addData("b2",b);
+                        ID3 += b;
                     }
                     else {
                         ID3++;
@@ -80,7 +80,7 @@ public class HuskyLensTeleOp extends LinearOpMode {
                 telemetry.addData("ID 1 Seen--Red", ID1);
                 telemetry.addData("ID 2 Seen--Blue", ID2);
                 telemetry.addData("ID 3 Seen--Yellow", ID3);
-                sleep(10);
+                sleep(1);
                 timer.reset();
                 telemetry.update();
             }
