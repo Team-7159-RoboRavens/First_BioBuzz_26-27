@@ -204,17 +204,19 @@ public class HuskyBallCounterTest {
     public void backBallFallsBehindLineAfterSplitKeepsCount() {
         // Row guessing (off on the robot since 2026-12-18) still works when turned on
         HuskyBallCounter.MAX_ROWS = 3;
-        // Two in a row counted together, then they come apart and the back one rolls back behind the line
+        // Two in a row come in together and count, then they come apart and the back one rolls back behind the line
         double lineAhead = HuskyBallCounter.floorDistanceAt(HuskyBallCounter.COUNT_LINE_Y);
-        double front = lineAhead - 2, back = front + D;
+        double front = 30;
+        for (; front > lineAhead - 2; front -= 0.5) {
+            frame(blob(ball(front, 0), ball(front + D, 0)));
+        }
+        assertEquals(2, counter.getCount());
+        double back = front + D;
         for (int i = 0; i < 40; i++) {
             if (back - front < D + 0.3) {
                 frame(blob(ball(front, 0), ball(back, 0)));
             } else {
                 frame(ball(front, 0), ball(back, 0));
-            }
-            if (i == 2) {
-                assertEquals(2, counter.getCount());
             }
             front -= 0.5;
             back = Math.min(back + 0.1, lineAhead + 2);
@@ -224,33 +226,42 @@ public class HuskyBallCounterTest {
     }
 
     @Test
-    public void gappedPairCountedAsThreeIsFixedWhenItSplits() {
-        // Row guessing (off on the robot since 2026-12-18) still works when turned on
-        HuskyBallCounter.MAX_ROWS = 3;
-        // A gap of most of a ball makes one box that looks like 3 touching balls. It crosses the line like that and
-        // counts 3, then the gap grows, they become two blocks and the extra comes back off
+    public void gappedPairInARowCountsTwo() {
+        // A gap of most of a ball makes one box (the front ball hides the floor behind it). Seen as one ball while
+        // together, it's two once the gap shows: the split adds the hidden one, never more
         // Needs the 45 deg bracket: at 60 deg a gap that big shows
         HuskyBallCounter.TILT_DEG = 45;
         HuskyBallCounter.LENS_ABOVE_ROOF = 42.0 / 25.4;
         HuskyBallCounter.COUNT_LINE_Y = 130;
         double lineAhead = HuskyBallCounter.floorDistanceAt(HuskyBallCounter.COUNT_LINE_Y);
-        double front = lineAhead - 1.5, back = front + 1.85 * D;
-        boolean sawThree = false;
-        for (int i = 0; i < 60 && front > 1; i++) {
+        double front = 30, back = front + 1.85 * D;
+        int most = 0;
+        while (back > 1) {
             HuskyBallCounter.Box f = ball(front, 0), b = ball(back, 0);
-            // Gap hidden for the first frames (one block), then they come apart
-            if (i < 4) {
+            boolean together = front > lineAhead - 1.5;
+            if (together) {
                 frame(blob(f, b));
             } else {
                 frame(f, b);
             }
-            sawThree |= counter.getCount() == 3;
-            front -= 0.6;
-            back -= i < 4 ? 0.6 : 0.1;
+            most = Math.max(most, counter.getCount());
+            front -= together ? 0.6 : 0.9;
+            back -= 0.6;
         }
         empty();
-        assertEquals(true, sawThree);
+        assertEquals(2, most);
         assertEquals(2, counter.getCount());
+    }
+
+    @Test
+    public void spatOutBallRollingBackInDoesNotCount() {
+        // First seen already past the line (thrown out from under the roller, 2026-12-18 trial 9): not a new ball
+        double lineAhead = HuskyBallCounter.floorDistanceAt(HuskyBallCounter.COUNT_LINE_Y);
+        for (double a = lineAhead - 2; a > 1; a -= 0.5) {
+            frame(ball(a, 0));
+        }
+        empty();
+        assertEquals(0, counter.getCount());
     }
 
     @Test

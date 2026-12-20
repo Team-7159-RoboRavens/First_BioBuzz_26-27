@@ -11,6 +11,7 @@ import org.firstinspires.ftc.teamcode.Autonomous.ThreeCycleBlueBase;
 import org.firstinspires.ftc.teamcode.Autonomous.ThreeCycleRedBase;
 import org.firstinspires.ftc.teamcode.Localization.KalmanPositionFilter;
 import org.firstinspires.ftc.teamcode.Localization.WallContact;
+import org.firstinspires.ftc.teamcode.AutoPreload;
 import org.firstinspires.ftc.teamcode.Robot;
 import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 
@@ -33,10 +34,15 @@ import org.firstinspires.ftc.teamcode.Shooter.ShotCalculator;
 // g2 right stick click = drive to a flower: the one the stick points at (like g1's dpad), or the nearest one with the
 //   stick centered. g2 left stick click with the stick on a diagonal = that g1 dpad diagonal's shoot spot drive.
 //   While g2 keeps that stick off center, g1 can't take the drive over.
+// g2 dpad = the same drives as g1's dpad (one button = flower, diagonal = shoot spot). Starts even while g1 drives,
+//   and g1 can't take it over while g2 holds the dpad. No shot tags in this teleop (TeleOpWorkingBot)
 // Auto park (also ParkButtonMap, the match and working bot teleops): turned on at init with dpad right (g1 or g2),
 // dpad left = off. Drives to the left park spot (g2 b switches left / right) so it stops PARK_STOP_EARLY before the
 // end of teleop. g1 can't take it over; it never starts or goes on while g2 b is held or g2 holds a stick drive, and
-// once it no longer has time it doesn't try
+// once it no longer has time it doesn't try.
+// Cayden teleop only: g2 left stick left / right (let go without a click) = left / right park spot, held down = no
+// auto park while held (like g2 b). g2 right stick left = auto preload on, right = off (AutoPreload), instead of
+// those two RPM presets (up / down still are presets)
 public class CaydenButtonMap extends WorkingBotButtonMap {
     // ---------------- Tuning: dpad drives ----------------
     public static double DRIVE_MAX_POWER = 1.0;
@@ -227,6 +233,12 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     public static double WALL_CREEP_SPEED = 8;
     public static double WALL_CREEP_POWER = 0.15;
     public static double WALL_CREEP_MAX = 0.3;
+    // Creep power fades to 0 over this many in/s up to WALL_CREEP_SPEED (a hard cutoff switched it on and off)
+    public static double WALL_CREEP_FADE = 4;
+    // Braking into a wall: along the wall it keeps the stick's own power, rounded up to full only when the stick's
+    // part along the wall is over WALL_SLIDE_FULL_FROM (all the way by WALL_SLIDE_FULL_AT)
+    public static double WALL_SLIDE_FULL_FROM = 0.8;
+    public static double WALL_SLIDE_FULL_AT = 0.95;
     // Stick let go (or pulling back too little): still brakes for a wall it goes toward faster than this, in/s.
     // 2026-12-18 154545 t=74.8 s coasted into the wall at 36 in/s
     public static double WALL_COAST_BRAKE_SPEED = 5;
@@ -367,11 +379,12 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private double flowerUpAt = Double.NEGATIVE_INFINITY;
     private boolean flowerDownNow = false;
 
-    // Dpad: buttons held, since when, and the last one that drove in this press
-    private int dpadCombo = 0, dpadFired = 0;
-    private double dpadSince = 0;
+    // Dpad per gamepad (0 = g1, 1 = g2): buttons held, since when, and the last one that drove in this press. Fired
+    // starts full so a dpad held over from init (auto park choice) doesn't drive
+    private final int[] dpadCombo = new int[2], dpadFired = {15, 15};
+    private final double[] dpadSince = new double[2];
 
-    // g2 stick drive: 0 = none, 1 = started by the right stick, 2 = the left stick
+    // g2 drive: 0 = none, 1 = started by the right stick, 2 = the left stick, 3 = the dpad
     private int g2Drive = 0;
     private boolean g2RightClickLast = false, g2LeftClickLast = false;
 
@@ -407,6 +420,14 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
     private final boolean[] hugActive = new boolean[4];
     private final double[] hugGap = new double[4];
     private final double[] hugLastPush = new double[4];
+
+    // g2 left stick past this far left / right / down picks the park spot / holds the park, and the other axis under
+    // PARK_STICK_OFF_AXIS (so diagonals for the shoot spot drives don't count)
+    public static double PARK_STICK = 0.7;
+    public static double PARK_STICK_OFF_AXIS = 0.5;
+    private boolean parkStickPushed = false, parkStickClicked = false, parkStickRight = false;
+    private double parkStickClickAt = Double.NEGATIVE_INFINITY;
+    private final AutoPreload autoPreload;
 
     // Shoots with the RPM sweep fit (SweepShotConfig, 2026-12-14). False = the older settings like the other teleops.
     // Only changed here in code
@@ -448,6 +469,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         robot = r;
         telemetry = op.telemetry;
         this.red = red;
+        autoPreload = new AutoPreload(r);
         Pose a = red ? ThreeCycleRedBase.FLOWER_POSE : ThreeCycleBlueBase.FLOWER_POSE;
         Pose b = red ? ThreeCycleRedBase.EXTRA_INTAKE_END_POSE : ThreeCycleBlueBase.EXTRA_INTAKE_END_POSE;
         for (Pose p : new Pose[]{a, b, turn180(a), turn180(b)}) {
@@ -511,6 +533,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             parkEstimateAt = Double.NEGATIVE_INFINITY;
         }
         g2BLast = bHeld;
+        boolean parkStickDown = cayden && readParkStick(now);
         if (mode == Mode.NONE) {
             g2Drive = 0;
         }
@@ -527,14 +550,18 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 lastResult = "taken over by the driver";
             }
             mode = Mode.NONE;
-            readDpad(now, false, position);
+            readDpad(0, g1.dpad_up, g1.dpad_down, g1.dpad_left, g1.dpad_right, now, false, position);
         } else {
-            readDpad(now, cayden && fieldPoseKnown && !locked, position);
+            readDpad(0, g1.dpad_up, g1.dpad_down, g1.dpad_left, g1.dpad_right, now,
+                    cayden && fieldPoseKnown && !locked, position);
             if (aPressed && fieldPoseKnown && !locked) {
                 startMirror(position.xInches, position.yInches, position.headingRadians, now);
             }
         }
         if (cayden) {
+            // g2 dpad = g1's dpad drives, starts even while g1 drives
+            readDpad(1, g2.dpad_up, g2.dpad_down, g2.dpad_left, g2.dpad_right, now,
+                    fieldPoseKnown && mode != Mode.PARKED, position);
             readG2Sticks(now, fieldPoseKnown, position);
         }
         if (pendingCorner != null && fieldPoseKnown && !driverInput()) {
@@ -542,7 +569,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             pendingCorner = null;
         }
         g2Held = g2Drive != 0 && mode != Mode.NONE && g2StickOff(g2Drive);
-        updatePark(now, position, fieldPoseKnown, bHeld, g2Held);
+        updatePark(now, position, fieldPoseKnown, bHeld || parkStickDown, g2Held);
         if (!fieldPoseKnown && mode != Mode.NONE) {
             mode = Mode.NONE;
             lastResult = "no field position";
@@ -730,8 +757,11 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 || g1.right_bumper;
     }
 
-    // The g2 stick that started a drive (1 right, 2 left) is off center
+    // The g2 stick that started a drive (1 right, 2 left) is off center, or (3) the g2 dpad is held
     private boolean g2StickOff(int stick) {
+        if (stick == 3) {
+            return g2.dpad_up || g2.dpad_down || g2.dpad_left || g2.dpad_right;
+        }
         return stick == 1 ? Math.hypot(g2.right_stick_x, g2.right_stick_y) > G2_STICK_HOLD
                 : Math.hypot(g2.left_stick_x, g2.left_stick_y) > G2_STICK_HOLD;
     }
@@ -769,6 +799,51 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             startDpadDrive(sy < 0, sy >= 0, sx < 0, sx >= 0, x, y, h, now);
             g2Drive = 2;
         }
+    }
+
+    // g2 left stick: left / right picks the park spot when it comes back to center (not if clicked on the way, that's a
+    // shoot spot drive). Returns true while it's held down (no auto park)
+    private boolean readParkStick(double now) {
+        double sx = g2.left_stick_x, sy = g2.left_stick_y;
+        if (g2.left_stick_button) {
+            parkStickClickAt = now;
+            parkStickClicked = true;
+        }
+        if (!parkStickPushed) {
+            if (Math.abs(sx) > PARK_STICK && Math.abs(sy) < PARK_STICK_OFF_AXIS) {
+                parkStickPushed = true;
+                parkStickRight = sx > 0;
+                parkStickClicked = g2.left_stick_button || now - parkStickClickAt < STICK_CLICK_GRACE;
+            }
+        } else if (Math.hypot(sx, sy) < STICK_REARM) {
+            parkStickPushed = false;
+            if (!parkStickClicked && parkRight != parkStickRight) {
+                parkRight = parkStickRight;
+                parkEstimateAt = Double.NEGATIVE_INFINITY;
+                if (mode == Mode.TO_PARK) {
+                    // Plans again to the new spot
+                    mode = Mode.NONE;
+                    lastResult = "park spot switched";
+                }
+            }
+        }
+        // Stick up is negative
+        return sy > PARK_STICK && Math.abs(sx) < PARK_STICK_OFF_AXIS;
+    }
+
+    @Override
+    protected boolean rightStickSidePush(boolean right) {
+        if (!caydenControls()) {
+            return false;
+        }
+        autoPreload.setOn(!right, System.nanoTime() / 1e9);
+        // One long buzz = off, two short = on
+        if (right) {
+            g2.rumble(400);
+        } else {
+            g2.rumbleBlips(2);
+        }
+        return true;
     }
 
     // Auto park on or off, set by the op mode at init
@@ -872,33 +947,35 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
 
     // Starts a drive once a dpad combination has been held DPAD_SETTLE_SECONDS. Letting go of part of a diagonal
     // doesn't start the single button's drive
-    private void readDpad(double now, boolean canStart, KalmanPositionFilter.FieldPosition position) {
-        int combo = (g1.dpad_up ? 1 : 0) | (g1.dpad_down ? 2 : 0) | (g1.dpad_left ? 4 : 0) | (g1.dpad_right ? 8 : 0);
+    // pad 0 = g1, 1 = g2 (a g2 drive can't be taken over by g1 while the dpad is held)
+    private void readDpad(int pad, boolean upB, boolean downB, boolean leftB, boolean rightBtn, double now,
+                          boolean canStart, KalmanPositionFilter.FieldPosition position) {
+        int combo = (upB ? 1 : 0) | (downB ? 2 : 0) | (leftB ? 4 : 0) | (rightBtn ? 8 : 0);
         if ((combo & 3) == 3 || (combo & 12) == 12) {
             // Opposite buttons together mean nothing
             combo = 0;
         }
         if (combo == 0) {
-            dpadCombo = 0;
-            dpadFired = 0;
+            dpadCombo[pad] = 0;
+            dpadFired[pad] = 0;
             return;
         }
-        if (combo != dpadCombo) {
-            dpadCombo = combo;
-            dpadSince = now;
+        if (combo != dpadCombo[pad]) {
+            dpadCombo[pad] = combo;
+            dpadSince[pad] = now;
         }
         if (!canStart) {
             // Held while the driver drives (or with no field position): this press does nothing
-            dpadFired |= combo;
+            dpadFired[pad] |= combo;
             return;
         }
-        if (now - dpadSince < DPAD_SETTLE_SECONDS || (dpadFired & combo) == combo) {
+        if (now - dpadSince[pad] < DPAD_SETTLE_SECONDS || (dpadFired[pad] & combo) == combo) {
             return;
         }
-        dpadFired = combo;
+        dpadFired[pad] = combo;
         boolean up = (combo & 1) != 0, down = (combo & 2) != 0, left = (combo & 4) != 0, rightB = (combo & 8) != 0;
         startDpadDrive(up, down, left, rightB, position.xInches, position.yInches, position.headingRadians, now);
-        g2Drive = 0;
+        g2Drive = pad == 1 ? 3 : 0;
     }
 
     // The g1 dpad's drive for these buttons: a diagonal = a shoot spot, one button = the flower on that wall
@@ -982,7 +1059,7 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         mode = Mode.TO_CORNER;
         cornerDone = false;
         // A dpad still held from the corner choice at init doesn't start a flower drive
-        dpadFired = 15;
+        dpadFired[0] = dpadFired[1] = 15;
         lastResult = "to the " + c.label + " corner";
     }
 
@@ -1786,6 +1863,10 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
             vals[1] = INTAKE_POWER;
         }
         boolean down = vals[3] == 1;
+        if (caydenControls()) {
+            vals[2] = autoPreload.update(vals[2], down, now);
+            telemetry.addData("Auto preload", autoPreload.describe());
+        }
         if (flowerDownNow && !down) {
             flowerUpAt = now;
         }
@@ -1932,9 +2013,11 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 } else {
                     cap = WALL_KV * err;
                 }
-                // Never stops short when pushed toward the wall slowly: creeps on until it touches
+                // Never stops short when pushed toward the wall slowly: creeps on until it touches. Fades out over
+                // WALL_CREEP_FADE in/s under WALL_CREEP_SPEED so it doesn't switch on and off there
                 if (powerToward[i] > 0 && v < WALL_CREEP_SPEED && turnSpeed[i] >= WALL_CREEP_SPEED) {
-                    cap = Math.max(cap, Math.min(Math.min(WALL_CREEP_MAX, powerToward[i]),
+                    double fade = Math.min(1, (WALL_CREEP_SPEED - v) / Math.max(0.5, WALL_CREEP_FADE));
+                    cap = Math.max(cap, fade * Math.min(Math.min(WALL_CREEP_MAX, powerToward[i]),
                             WALL_CREEP_POWER * SPEED_FORWARD / spp));
                 }
             }
@@ -1947,23 +2030,26 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
         double ny = clampAxis(py, wallCap[2], wallCap[3]);
         boolean xCut = Math.abs(nx) < Math.abs(px) - 1e-9 && nx * px >= 0;
         boolean yCut = Math.abs(ny) < Math.abs(py) - 1e-9 && ny * py >= 0;
-        // The other direction gets some of the power the braked one gave up, unless that one is limited too. The
-        // share is the stick's power (0 to 1), so a light push slides along the wall about as slow as the stick asks
-        double share = Math.min(1, mag);
-        if (xCut && ny == py && Math.abs(py) > 0.05) {
-            double full = Math.sqrt(Math.max(0, mag * mag - nx * nx));
-            double scaled = Math.signum(py) * Math.max(Math.abs(py), Math.abs(py) + share * (full - Math.abs(py)));
-            ny = clampAxis(scaled, wallCap[2], wallCap[3]);
-        } else if (yCut && nx == px && Math.abs(px) > 0.05) {
-            double full = Math.sqrt(Math.max(0, mag * mag - ny * ny));
-            double scaled = Math.signum(px) * Math.max(Math.abs(px), Math.abs(px) + share * (full - Math.abs(px)));
-            nx = clampAxis(scaled, wallCap[0], wallCap[1]);
+        // Along the wall it keeps the stick's own power, and only rounds up toward the power the braked direction
+        // gave up when the stick's part along the wall is near max (WALL_SLIDE_FULL_FROM to WALL_SLIDE_FULL_AT)
+        if (xCut && ny == py) {
+            ny = clampAxis(slidePower(py, Math.sqrt(Math.max(0, mag * mag - nx * nx))), wallCap[2], wallCap[3]);
+        } else if (yCut && nx == px) {
+            nx = clampAxis(slidePower(px, Math.sqrt(Math.max(0, mag * mag - ny * ny))), wallCap[0], wallCap[1]);
         }
         if (nx != fx || ny != fy) {
             wallBraking = true;
         }
         power[0] = nx;
         power[1] = ny;
+    }
+
+    // Power along the wall while the push into it is braked: the stick's own, rounded up to full only near max
+    private static double slidePower(double along, double full) {
+        double a = Math.abs(along);
+        double span = Math.max(0.01, WALL_SLIDE_FULL_AT - WALL_SLIDE_FULL_FROM);
+        double blend = Math.max(0, Math.min(1, (a - WALL_SLIDE_FULL_FROM) / span));
+        return Math.signum(along) * Math.max(a, a + blend * (full - a));
     }
 
     // Pushed against a wall (power toward it, not moving): moves the pose there and learns where the wall is
@@ -2178,7 +2264,8 @@ public class CaydenButtonMap extends WorkingBotButtonMap {
                 p = lastResult;
             } else {
                 double start = MATCH_SECONDS - PARK_STOP_EARLY - parkEstimate - PARK_START_MARGIN;
-                p = String.format(java.util.Locale.US, "%s spot (g2 b switches)%s", parkRight ? "right" : "left",
+                p = String.format(java.util.Locale.US, "%s spot (%s)%s", parkRight ? "right" : "left",
+                        caydenControls() ? "g2 left stick left / right, down = hold" : "g2 b switches",
                         Double.isNaN(parkEstimate) ? "" : String.format(java.util.Locale.US, ", starts at about %.0f s", start));
             }
             telemetry.addData("Auto park", p);

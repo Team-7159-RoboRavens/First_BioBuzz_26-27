@@ -92,8 +92,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     // Never before MIN_SPIN_UP_TIME, always by SPIN_UP_TIME. Lower MIN until the first ball starts falling short
     protected static final double MIN_SPIN_UP_TIME = 0.5;
     protected static final double SPIN_UP_TIME = 4.7;
-    // Flywheel counts as at speed within this many RPM of the target
-    protected static final double RPM_TOLERANCE = 3;
+    // Flywheel counts as at speed within this many RPM of the target, 4 = one RPM reading step (3.13)
+    protected static final double RPM_TOLERANCE = 4;
     protected static final double SPIN_UP_SETTLE_TIME = 0.3;
     // Later volleys feed once the RPM is within RPM_TOLERANCE (volley 3 can use a different RPM than volley 2),
     // or after this many seconds
@@ -208,6 +208,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     protected static final double FLOWER3_APPROACH_DISTANCE = 6;
     // The intake never stops until this many volleys are done
     protected static final int INTAKE_ON_VOLLEYS = 3;
+    // After this many volleys the intake is off driving to the extra flower or to park (2026-12-19)
+    protected static final int INTAKE_OFF_AFTER_VOLLEYS = 4;
     protected static final double SHOOT2_TO_PARK_TIMEOUT = 6.0;
     protected static final double RETURN_TO_SHOOT1_TIMEOUT = 5.0;
     protected static final double BACK_TO_PICKUP_TIMEOUT = 3.0;
@@ -432,6 +434,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
     private boolean wallSawTip = false;
     // Parking from the extra flower: the intake stays on until the robot is parked
     private boolean intakeUntilParked = false;
+    // Park drive started from a spot where it picks up balls (flower, garden, wall): only then the intake stays on
+    private boolean parkFromPickup = false;
     private int volleysDone = 0;
     // Time in the state the flower shake ended, -1 while shaking
     private double flowerShakeDone = -1;
@@ -1590,7 +1594,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 && pathState != PathState.DONE) {
             Log.w("ThreeCycleAutoBase", String.format(Locale.US, "past park deadline %.1fs, going to park",
                     getParkDeadline()));
-            mechanisms.intakeKeepFlywheel();
+            if (isPickupSpot(pathState)) {
+                mechanisms.intakeKeepFlywheel();
+            } else {
+                mechanisms.resetFeeder();
+                mechanisms.stopIntake();
+            }
             // Cut off at a flower: keep intaking on the way out, flower down, then preload (PARK_INTAKE_TIME)
             parkIntakeStart = isAtFlower(pathState) ? opModeTimer.seconds() : -1;
             intakeUntilParked = pathState == PathState.EXTRA_INTAKE || pathState == PathState.EXTRA_PICKUP;
@@ -1840,7 +1849,13 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                 } else {
                     primeFlywheel();
                 }
-                travelEmpty(getExtraIntakeEndPose());
+                if (intakeOffAfterLastVolley()) {
+                    // Turned back on at the flower (EXTRA_INTAKE)
+                    mechanisms.resetFeeder();
+                    mechanisms.stopIntake();
+                } else {
+                    travelEmpty(getExtraIntakeEndPose());
+                }
                 if (pathTimer.seconds() > getExtraLowerDelay()) {
                     mechanisms.lowerFlower();
                 }
@@ -1981,7 +1996,12 @@ public abstract class ThreeCycleAutoBase extends OpMode {
                     if (pathTimer.seconds() > raiseDelay) {
                         mechanisms.raiseFlower();
                     }
-                    if (empty) {
+                    if (!parkFromPickup) {
+                        // From a shoot spot: nothing to pick up on the way
+                        intakeTailStart = -1;
+                        mechanisms.resetFeeder();
+                        mechanisms.stopIntake();
+                    } else if (empty) {
                         mechanisms.intakeAndShoot();
                     }
                 }
@@ -2036,6 +2056,11 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         return true;
     }
 
+    // Volley 4 shot and not coming from a flower: nothing more to pick up on the way
+    private boolean intakeOffAfterLastVolley() {
+        return volleysDone >= INTAKE_OFF_AFTER_VOLLEYS && !intakeUntilParked && intakeTailStart < 0;
+    }
+
     // Transfer off, the intake too once INTAKE_ON_VOLLEYS are done or the garden tail is over
     private void stopIntakeIfDone() {
         if (volleysDone < INTAKE_ON_VOLLEYS && !intakeOffForDrive) {
@@ -2053,6 +2078,18 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         } else {
             mechanisms.resetFeeder();
             mechanisms.stopIntake();
+        }
+    }
+
+    // Flowers, the garden and the wall: the park drive from here keeps the intake on
+    private static boolean isPickupSpot(PathState state) {
+        switch (state) {
+            case WALL_INTAKE:
+            case WALL_PICKUP:
+            case WALL_BACK_OUT:
+                return true;
+            default:
+                return isAtFlower(state);
         }
     }
 
@@ -2134,6 +2171,10 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         }
         noTimeToCross = false;
         parkFromVolley3 = newState == PathState.SHOOT_POS2_PARK_POS && pathState == PathState.SHOOT_PRELOAD3;
+        if (newState == PathState.SHOOT_POS2_PARK_POS && pathState != PathState.SHOOT_POS2_PARK_POS) {
+            parkFromPickup = isPickupSpot(pathState);
+            Log.i("ThreeCycleAutoBase", "park from " + pathState + ", intake " + (parkFromPickup ? "on" : "off"));
+        }
         pathState = newState;
         pathStarted = false;
         feedStartTime = -1;
@@ -2270,6 +2311,7 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         intakeOffForDrive = false;
         crossTarget = null;
         intakeUntilParked = false;
+        parkFromPickup = false;
         empty = false;
         mechanisms.setFlywheelBrake(true);
         setPathState(getFirstState());
@@ -2327,6 +2369,8 @@ public abstract class ThreeCycleAutoBase extends OpMode {
         driveLog.setMechanisms(mechanisms.getIntakeSent(), jamGuard.getCurrent(),
                 jamGuard.isReversing() ? 1 : jamGuard.gaveUp() ? 2 : 0, mechanisms.isFeederOn(),
                 mechanisms.getFlowerPosition());
+        driveLog.setFlywheel(mechanisms.getFlywheelRPM(), mechanisms.getFlywheelTargetRPM(),
+                mechanisms.isFlywheelRamping());
         driveLog.record(opModeTimer.seconds(), pathState.toString(), pathTimer.seconds(), follower);
         // Here, not in statePathUpdate, so autos that replace a state (SafeAuto's park transfer) still raise it
         if (flowerRaisePending && pathTimer.seconds() >= flowerRaiseDelay) {

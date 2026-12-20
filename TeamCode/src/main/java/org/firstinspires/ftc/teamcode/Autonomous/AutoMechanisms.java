@@ -232,6 +232,7 @@ public class AutoMechanisms {
     public double getIntakeSent() { return intakeSent; }
     public boolean isFeederOn() { return feederOn; }
     public double getFlowerPosition() { return flowerPosition; }
+    public double getFlywheelTargetRPM() { return flywheelRPM; }
 
     public void lowerFlower(){
         setFlower(0.90);

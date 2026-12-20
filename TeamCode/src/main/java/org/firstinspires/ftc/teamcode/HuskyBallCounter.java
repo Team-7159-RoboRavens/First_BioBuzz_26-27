@@ -17,6 +17,9 @@ import java.util.List;
 //    from the real ball (the shooter's BALL_RADIUS) on the floor seen by the camera (height, tilt, field of view)
 // 3. Clusters are followed frame to frame. When clusters merge or split their counts are handed on, so nothing counts twice
 // 4. A cluster counts when its center passes the count line. If it later turns out to hold more balls, the extra counts
+// 5. The camera can't see the last few inches before the roller. A ball that comes back out of there (bounced off the
+//    roller, intake full, robot backed up) and goes back over the line takes a ball back off, at most as many as were
+//    counted and then lost from view. It counts again if it goes back in
 // Image is 320 x 240, y down. Tune with HuskyBallCountTest
 public class HuskyBallCounter {
     // ---------------- Tuning ----------------
@@ -49,16 +52,13 @@ public class HuskyBallCounter {
     public static double COL_EXTRA_FRACTION = 0.7;
     public static double ROW_EXTRA_FRACTION = 0.75;
     public static int MAX_COLS = 3;
-    // 1 = side by side only. Moving balls come out 15-30% taller (motion blur, still balls fit the model), and two balls
-    // touching diagonally make a 2x2 box, so rows over-counted: 2026-12-18 replay 3 -> 6 of 9 right with 1 (and the
-    // exit edge fix in regroup). 3 turns the row guess back on
+    // 1 = side by side only. Moving balls come out 15-30% taller (motion blur, about 24 ms x speed), and two balls
+    // touching diagonally make a 2x2 box, so rows over-counted. Balls one behind another are counted from the tracks
+    // instead (regroup). 3 turns the row guess back on (2026-12-19 replay: 2 of 9 with the new regroup)
     public static int MAX_ROWS = 1;
     public static int MAX_PER_CLUSTER = 4;
     // Clusters smaller than this part of a ball, in both width and height, are noise
     public static double MIN_BALL_FRACTION = 0.35;
-    // A piece cut off by the exit edge shorter than this part of a ball is mostly under the roller: the balls it held
-    // went in and aren't taken back when the cluster splits (2026-12-18 replay: 0.3-0.8 all score the same)
-    public static double EXIT_GONE_FRACTION = 0.5;
     // Blocks closer than this part of a ball are one cluster (separate balls merged by it are still counted by size)
     public static double MERGE_GAP_FRACTION = 0.3;
     // Color IDs that are balls, empty = every learned ID
@@ -153,6 +153,8 @@ public class HuskyBallCounter {
         boolean seenPast;
         // Taken off the count while going back out during an outtake
         boolean outCounted;
+        // First seen already past the line (a spat-out ball rolling back): never counts in
+        boolean bornPast;
 
         double progress() {
             return toProgress(box.cy());
@@ -376,15 +378,7 @@ public class HuskyBallCounter {
                 }
             } else if (group.isEmpty()) {
                 for (Cluster c : groupClusters) {
-                    Track t = new Track();
-                    t.id = nextId++;
-                    t.box = c.box;
-                    t.lastSeen = now;
-                    t.lastMoveTime = now;
-                    t.frames = 1;
-                    t.addGuess(c.balls);
-                    c.trackId = t.id;
-                    next.add(t);
+                    next.add(newTrack(c, now));
                 }
             } else if (group.size() == 1 && groupClusters.size() == 1) {
                 Track t = group.get(0);
@@ -401,6 +395,7 @@ public class HuskyBallCounter {
         tracks.addAll(next);
 
         double line = toProgress(COUNT_LINE_Y);
+        int hidden = getHidden();
         for (Track t : tracks) {
             if (t.lastSeen != now) {
                 continue;
@@ -409,65 +404,113 @@ public class HuskyBallCounter {
             if (p >= line) {
                 t.seenPast = true;
             }
-            if (!reversing && t.confirmed() && p >= line && t.est > t.counted) {
+            if (!reversing && !t.bornPast && t.confirmed() && p >= line && t.est > t.counted) {
                 add(t.est - t.counted);
                 t.counted = t.est;
-            } else if (t.seenPast && t.counted > 0 && p < line - LINE_HYSTERESIS) {
-                takeBack(t.counted);
+            } else if (t.seenPast && p < line - LINE_HYSTERESIS && (t.counted > 0 || t.confirmed())) {
+                // Went back out over the line: its own counted balls come off, and the rest of it came back out of
+                // the blind spot in front of the roller (counted, then lost from view), so it comes off those
+                int back = t.counted;
+                if (!t.outCounted && t.confirmed()) {
+                    int more = Math.min(Math.max(0, t.est - t.counted), hidden);
+                    hidden -= more;
+                    back += more;
+                }
+                takeBack(back);
                 t.counted = 0;
                 t.outCounted = true;
-            } else if (reversing && t.seenPast && !t.outCounted && t.confirmed() && p < line - LINE_HYSTERESIS) {
-                // Came out from under the roller (never counted in by this track) and went back over the line
-                takeBack(t.est);
-                t.outCounted = true;
+                // Behind the line now: counts again if it goes back in
+                t.seenPast = false;
+                t.bornPast = false;
             }
         }
     }
 
-    // Clusters merged or split: balls and counts are shared out front to back so the total stays the same
+    // Balls counted in that are out of view: under the roller, or in the blind spot between the image bottom and the
+    // roller. A ball coming back out of there can only take back one of these
+    public int getHidden() {
+        int seen = 0;
+        for (Track t : tracks) {
+            seen += t.counted;
+        }
+        return Math.max(0, count - seen);
+    }
+
+    // Clusters merged or split: balls stay with the tracks they came from (2026-12-19, replay of the 12-18 test 6 -> 8 of 9).
+    // A track whose predicted box touches no piece has left (under the roller) or is hidden: it stays a lost track and
+    // keeps its own count, so it isn't handed to the ball behind it. Merging pieces hold as many balls as the tracks
+    // going in, because two balls with a gap make the same box as three touching. A split can show balls that were
+    // hidden, never fewer. Counted balls go to pieces whose front edge is past the line, front first
     private List<Track> regroup(List<Track> group, List<Cluster> groupClusters, double now) {
+        List<Track> out = new ArrayList<>();
+        List<Track> alive = new ArrayList<>();
+        for (Track t : group) {
+            double shift = t.vy * Math.max(0, now - t.lastSeen);
+            double m = 0.3 * ballPxAt(t.box.cy());
+            boolean hit = false;
+            for (Cluster c : groupClusters) {
+                hit |= t.box.left - m <= c.box.right() && c.box.left <= t.box.right() + m
+                        && t.box.top + shift - m <= c.box.bottom() && c.box.top <= t.box.bottom() + shift + m;
+            }
+            if (hit) {
+                alive.add(t);
+            } else if (now - t.lastSeen < LOST_TIME) {
+                out.add(t);
+            }
+        }
+        if (alive.isEmpty()) {
+            for (Cluster c : groupClusters) {
+                out.add(newTrack(c, now));
+            }
+            return out;
+        }
         int poolEst = 0, poolCounted = 0, frames = 0;
         double vy = 0;
-        boolean outCounted = false;
-        for (Track t : group) {
+        boolean outCounted = false, bornPast = true;
+        for (Track t : alive) {
             outCounted |= t.outCounted;
+            bornPast &= t.bornPast;
             poolEst += t.est;
             poolCounted += t.counted;
             frames = Math.max(frames, t.frames);
             vy += t.vy;
         }
-        vy /= group.size();
+        vy /= alive.size();
         // Front first
         Collections.sort(groupClusters, (a, b) -> Double.compare(toProgress(b.box.cy()), toProgress(a.box.cy())));
+        int n = groupClusters.size();
+        int[] est = new int[n];
         int measured = 0;
-        for (Cluster c : groupClusters) {
-            measured += c.balls;
-        }
-        // Balls with a gap of up to about one ball between them still make one box (the front one hides the floor behind
-        // it), so a merged cluster can be guessed one ball too many. Separate pieces fully in view measure right: trust
-        // them over the merged guess and take back what that over-counted. A piece cut off by the edge balls come in
-        // from, or a side, may still hold more, then the old guess is kept. Cut off going out doesn't matter
-        boolean clipped = false;
-        for (Cluster c : groupClusters) {
-            boolean entryCut = FLOW_DOWN ? c.box.top <= 1 : c.box.bottom() >= IMAGE_HEIGHT - 1;
-            clipped |= entryCut || c.box.left <= 1 || c.box.right() >= IMAGE_WIDTH - 1;
-        }
-        // A cluster gone from view, or a piece cut short by the exit edge, went in: don't take it back
-        // (2026-12-18 test: 4 balls taken back as they went under the roller)
-        boolean gone = groupClusters.size() < group.size();
-        for (Cluster c : groupClusters) {
-            boolean exitCut = FLOW_DOWN ? c.box.bottom() >= IMAGE_HEIGHT - 1 : c.box.top <= 1;
-            gone |= exitCut && c.box.height < EXIT_GONE_FRACTION * c.ballHeightPx;
-        }
-        if (!clipped && !gone && poolCounted > measured) {
-            takeBack(poolCounted - measured);
-            poolCounted = measured;
-        }
-        int extraEst = clipped ? Math.max(0, poolEst - measured) : 0;
-        List<Track> out = new ArrayList<>();
-        for (int i = 0; i < groupClusters.size(); i++) {
+        boolean entryCut = false;
+        for (int i = 0; i < n; i++) {
             Cluster c = groupClusters.get(i);
-            boolean last = i == groupClusters.size() - 1;
+            est[i] = c.balls;
+            measured += c.balls;
+            entryCut |= FLOW_DOWN ? c.box.top <= 1 : c.box.bottom() >= IMAGE_HEIGHT - 1;
+        }
+        int total = n <= alive.size() && !entryCut ? poolEst : Math.max(measured, poolEst);
+        int sum = measured;
+        while (sum < total) {
+            // Hidden at the back (entry side)
+            est[n - 1]++;
+            sum++;
+        }
+        while (sum > total) {
+            int k = 0;
+            for (int i = 1; i < n; i++) {
+                if (est[i] > est[k]) {
+                    k = i;
+                }
+            }
+            if (est[k] <= 1) {
+                break;
+            }
+            est[k]--;
+            sum--;
+        }
+        double line = toProgress(COUNT_LINE_Y);
+        for (int i = 0; i < n; i++) {
+            Cluster c = groupClusters.get(i);
             Track t = new Track();
             t.id = nextId++;
             t.box = c.box;
@@ -476,9 +519,15 @@ public class HuskyBallCounter {
             t.vy = vy;
             t.frames = frames + 1;
             t.outCounted = outCounted;
+            t.bornPast = bornPast;
             // Already believed, no waiting
-            t.est = c.balls + (last ? extraEst : 0);
-            int give = last ? poolCounted : Math.min(poolCounted, t.est);
+            t.est = est[i];
+            double front = FLOW_DOWN ? c.box.bottom() : IMAGE_HEIGHT - c.box.top;
+            int give = front >= line ? Math.min(poolCounted, t.est) : 0;
+            if (i == n - 1 && poolCounted - give > 0) {
+                // Counted balls that went back over the line stay on the back piece
+                give = poolCounted;
+            }
             t.counted = give;
             poolCounted -= give;
             t.est = Math.max(t.est, t.counted);
@@ -486,6 +535,20 @@ public class HuskyBallCounter {
             out.add(t);
         }
         return out;
+    }
+
+    private Track newTrack(Cluster c, double now) {
+        Track t = new Track();
+        t.id = nextId++;
+        t.box = c.box;
+        t.lastSeen = now;
+        t.lastMoveTime = now;
+        t.frames = 1;
+        // First seen already past the line: a ball spat out from under the roller rolling back, not a new one
+        t.bornPast = toProgress(c.box.cy()) >= toProgress(COUNT_LINE_Y);
+        t.addGuess(c.balls);
+        c.trackId = t.id;
+        return t;
     }
 
     private void follow(Track t, Box b, double now) {
@@ -510,7 +573,7 @@ public class HuskyBallCounter {
     private void drop(Track t, double now, boolean reversing) {
         double moved = (FLOW_DOWN ? t.vy : -t.vy) * (now - t.lastSeen);
         double p = t.progress() + Math.max(0, moved);
-        if (!reversing && t.confirmed() && p >= toProgress(COUNT_LINE_Y) && t.est > t.counted) {
+        if (!reversing && !t.bornPast && t.confirmed() && p >= toProgress(COUNT_LINE_Y) && t.est > t.counted) {
             add(t.est - t.counted);
         }
     }
@@ -602,7 +665,7 @@ public class HuskyBallCounter {
         takenBack = 0;
     }
 
-    // Balls in, after any taken back
+    // Balls in, after any taken back. No cap: the point is to see a 5th ball
     public int getCount() {
         return count;
     }

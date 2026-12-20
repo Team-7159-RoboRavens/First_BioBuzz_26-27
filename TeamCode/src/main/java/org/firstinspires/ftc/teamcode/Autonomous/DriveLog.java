@@ -21,7 +21,8 @@ import java.util.Locale;
 // For measuring acceleration, braking and wheel slip (drive gear ratio question, 2026-12-08).
 // Columns: t, path state, path time, x, y, heading_deg, vx, vy (field in/s, Pedro), omega_dps,
 // lf, rf, lb, rb power (what Pedro sent), lf_v, rf_v, lb_v, rb_v wheel encoder ticks/s, voltage
-// (read every 0.5 s), braking (Foresight), heading_err_deg, path_err_in, busy, loop_ms
+// (read every 0.5 s), braking (Foresight), heading_err_deg, path_err_in, busy, loop_ms, intake, intake_amps, jam,
+// transfer, flower, fly_rpm, fly_target (set RPM, code units), fly_ramping (1 = spin up ramp, not yet at speed control)
 public class DriveLog {
     public static boolean ENABLED = true;
     // Voltage is a separate hub read, so not every loop
@@ -46,7 +47,8 @@ public class DriveLog {
         voltageSensor = hardwareMap.voltageSensor.iterator().next();
         fileName = opModeName + "_" + new SimpleDateFormat("MMdd_HHmmss", Locale.US).format(new Date()) + "_drive.csv";
         rows.append("t,state,path_t,x,y,heading_deg,vx,vy,omega_dps,lf,rf,lb,rb,lf_v,rf_v,lb_v,rb_v,voltage,")
-                .append("braking,heading_err_deg,path_err_in,busy,loop_ms,intake,intake_amps,jam,transfer,flower\n");
+                .append("braking,heading_err_deg,path_err_in,busy,loop_ms,intake,intake_amps,jam,transfer,flower,")
+                .append("fly_rpm,fly_target,fly_ramping\n");
     }
 
     // Mechanism state for the next record(): intake power sent, its last current read (amps, only read while it
@@ -54,12 +56,21 @@ public class DriveLog {
     private double intakePower, intakeAmps, flower;
     private int jam;
     private boolean transfer;
+    private double flyRPM, flyTarget;
+    private boolean flyRamping;
     public void setMechanisms(double intakePower, double intakeAmps, int jam, boolean transfer, double flower) {
         this.intakePower = intakePower;
         this.intakeAmps = intakeAmps;
         this.jam = jam;
         this.transfer = transfer;
         this.flower = flower;
+    }
+
+    // Flywheel for the next record(): RPM now, its set RPM, spin up ramp on (2026-12-19, volley 1 waits 1.3-4.7 s)
+    public void setFlywheel(double rpm, double target, boolean ramping) {
+        flyRPM = rpm;
+        flyTarget = target;
+        flyRamping = ramping;
     }
 
     // Call once per loop after follower.update(). getPower() is the cached last command and getVelocity()
@@ -108,7 +119,10 @@ public class DriveLog {
         num(intakeAmps, 2);
         rows.append(jam).append(',');
         rows.append(transfer ? 1 : 0).append(',');
-        rows.append(Math.round(flower * 1000) / 1000.0).append('\n');
+        rows.append(Math.round(flower * 1000) / 1000.0).append(',');
+        num(flyRPM, 1);
+        num(flyTarget, 1);
+        rows.append(flyRamping ? 1 : 0).append('\n');
     }
 
     // Fixed decimals without String.format, which is slow every loop

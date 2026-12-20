@@ -94,8 +94,9 @@ public abstract class TeleOpWorkingBot extends OpMode{
         robot = new Robot(hardwareMap, 10);
         bm = createButtonMap();
         bm.debugTelemetry = !isMatch();
-        // Shot tags on g2's dpad + x / y / b / a, not in matches. The strafe tests do their own
-        bm.tagShots = !isMatch() && !(this instanceof StrafeShootTest);
+        // Shot tags on g2's dpad + x / y / b / a, not in matches. The strafe tests do their own. Cayden teleop: none,
+        // g2's dpad drives there
+        bm.tagShots = !isMatch() && !(this instanceof StrafeShootTest) && !(this instanceof CaydenTeleOp);
         // The strafe tests always start in the corner
         bm.startPoseChoice = !(this instanceof StrafeShootTest);
         controlHubVoltageSensor = hardwareMap.get(VoltageSensor.class, "Control Hub");

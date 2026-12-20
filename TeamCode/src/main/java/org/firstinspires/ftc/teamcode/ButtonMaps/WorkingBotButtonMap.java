@@ -106,6 +106,13 @@ public class         WorkingBotButtonMap extends PinpointBM {
     public static double AIM_TARGET_SMOOTH_SECONDS = 0.15;
     public static double AIM_TARGET_JUMP_DEG = 6;
     public static double FINE_AIM_RELEASE_DEG = 0.6;
+    // Standing still the aim leads for no speed, up to AIM_FULL_SPEED it fades in. 2026-12-19, 12-18 Cayden logs:
+    // standing still the target moved 0.1 deg a row while the robot didn't turn, but 0.9 (p90 2.4) once it turned
+    // even 1-4 deg/s. The aim's own small turns read as ~1-3 in/s and the lead moves the target ~0.9 deg per in/s at
+    // 58 in, so it kept chasing until RT was let go. Still jitters: raise AIM_STILL_SPEED. 0 and 0 = off.
+    // The feed check still uses the measured speed
+    public static double AIM_STILL_SPEED = 2.5;
+    public static double AIM_FULL_SPEED = 6;
     // While aiming, the drive power is cut so the turn always gets its power (instead of everything scaled down
     // together, which halved the turn at full strafe power). False = the old scaling
     public static boolean AIM_TURN_PRIORITY = true;
@@ -127,8 +134,9 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Triggers past this count as pressed
     public static double INTAKE_TRIGGER_PRESSED = 0.1;
     // g2 y runs the transfer forward this long (the preload), seconds
-    // Same as the autos' TRANSFER_TAIL_TIME. 192 rpm servo: 0.35 x 94/192, plus 10% for spinning up
-    public static double TRANSFER_STEP_SECONDS = 0.19;
+    // 192 rpm servo: 0.35 x 94/192, plus 10% for spinning up, then -9% and +7% (2026-12-19 driver). The autos'
+    // TRANSFER_TAIL_TIME is still 0.19
+    public static double TRANSFER_STEP_SECONDS = 0.185;
     private long transferStepEndNanos = 0;
     // When auto shoot feeds: Shooter/AutoShootCheck has the tuning, the autos use the same check
     private final AutoShootCheck shootCheck = new AutoShootCheck();
@@ -690,8 +698,10 @@ public class         WorkingBotButtonMap extends PinpointBM {
         boolean wantModel = ShotCalculator.USE_CLEARANCE_MODEL && (aiming || !MODEL_ONLY_WHILE_AIMING);
         // Every MODEL_EVERY_LOOPS loops, the loops in between reuse its last correction on this loop's plain aim
         boolean useModel = wantModel && (modelLoop++ % Math.max(1, MODEL_EVERY_LOOPS) == 0);
+        double aimSpeedScale = aimSpeedScale();
         shot = fieldPoseKnown ? ShotCalculator.solve(position.xInches, position.yInches, position.headingRadians,
-                velX, velY, accelX, accelY, aimTargetRate(), red, useModel, wantModel && !useModel, true) : null;
+                velX * aimSpeedScale, velY * aimSpeedScale, accelX * aimSpeedScale, accelY * aimSpeedScale,
+                aimTargetRate(), red, useModel, wantModel && !useModel, true) : null;
         if (!wantModel) {
             // Run it on the first loop of the next aim
             modelLoop = 0;
@@ -919,6 +929,19 @@ public class         WorkingBotButtonMap extends PinpointBM {
     // Auto shoot's simulated ball still uses the measured rate
     private double aimTargetRate() {
         return shot != null && shot.valid ? shot.headingRate : 0;
+    }
+
+    // Share of the measured speed the aim leads for: 0 up to AIM_STILL_SPEED, all of it from AIM_FULL_SPEED
+    private double aimSpeedScale() {
+        double speed = Math.hypot(velX, velY);
+        if (speed <= AIM_STILL_SPEED) {
+            return 0;
+        }
+        if (speed >= AIM_FULL_SPEED || AIM_FULL_SPEED <= AIM_STILL_SPEED) {
+            return 1;
+        }
+        // The speed used goes 0 -> AIM_FULL_SPEED in a straight line, no step at either end
+        return (speed - AIM_STILL_SPEED) / (AIM_FULL_SPEED - AIM_STILL_SPEED) * AIM_FULL_SPEED / speed;
     }
 
     // Fine aim's smoothed target heading (AIM_TARGET_SMOOTH_SECONDS), NaN = start over. Starts over (and stops
@@ -1903,7 +1926,10 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 rpmStickDown = false;
                 rpmStickReleased = stickNow;
                 if (stickDrives && !rpmStickClicked) {
-                    pickPreset(pushedPreset);
+                    boolean side = pushedPreset == PRESET_LEFT || pushedPreset == PRESET_RIGHT;
+                    if (!side || !rightStickSidePush(pushedPreset == PRESET_RIGHT)) {
+                        pickPreset(pushedPreset);
+                    }
                 }
             }
         } else if (stick > RPM_STICK && stickNow - rpmStickReleased >= RPM_STICK_LOCKOUT) {
@@ -1918,6 +1944,11 @@ public class         WorkingBotButtonMap extends PinpointBM {
                 pickPreset(pushedPreset);
             }
         }
+    }
+
+    // Cayden teleop: g2 right stick left / right (let go without a click) is used here instead of a preset. True = used
+    protected boolean rightStickSidePush(boolean right) {
+        return false;
     }
 
     // A click this soon before a stick push still counts as part of it, seconds
